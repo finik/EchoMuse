@@ -86,6 +86,43 @@ def test_a_missing_script_is_installed_on_both_copies(shell):
         assert f"{shell.img}/{name}" in shell.pushed
 
 
+def test_the_privacy_guard_lands_where_it_runs_before_zygote(shell):
+    # It has one job and about fifteen seconds to do it: Amazon's framework
+    # latches the microphone off at ~15s into every boot, and the driver has
+    # to be disabled before that. service.d starts far too late, so a guard
+    # delivered there would be a file that looks installed and changes
+    # nothing. Both post-fs-data.d copies, or it is not done.
+    em_state.boards["SPOT"] = "rook"
+    shell.img = "/sbin/.core/img/.core/post-fs-data.d"
+
+    asyncio.run(em_rookpayload.sync_post_fs_scripts(object(), "SPOT"))
+
+    for name in em_rookpayload.POST_FS_SCRIPTS.values():
+        assert f"/data/adb/post-fs-data.d/{name}" in shell.pushed
+        assert f"{shell.img}/{name}" in shell.pushed
+        assert f"/data/adb/service.d/{name}" not in shell.pushed
+    assert any("mkdir -p /data/adb/post-fs-data.d" in c
+               for c in shell.commands), \
+        "nothing has ever written here — the directory may not exist"
+
+
+def test_the_guard_disables_the_driver_before_handing_the_button_back():
+    # The order is the fix. shutdown_dialog_state=1 sets priv_dis, which is
+    # what makes system_server's trigger a no-op; the 0 is what gives the
+    # user their mute button back, and it must come after the boot, not
+    # before it.
+    src = (em_rookpayload.PAYLOADS_DIR
+           / "04-rook-privacy-guard.sh").read_text()
+
+    disable = src.index('echo 1 > "$KEYPAD/shutdown_dialog_state"')
+    enable = src.index('echo 0 > "$KEYPAD/shutdown_dialog_state"')
+    assert disable < enable, "the button came back before the driver was shut"
+    assert "sys.boot_completed" in src[disable:enable], \
+        "the driver is re-enabled without waiting for the boot to finish"
+    assert src[disable:enable].count("&") == 0 or "(" in src[disable:enable], \
+        "post-fs-data blocks the boot — the wait has to be backgrounded"
+
+
 def test_a_script_already_in_step_is_not_pushed(shell):
     want = {}
     for src, name in em_rookpayload.SERVICE_SCRIPTS.items():
@@ -133,12 +170,13 @@ def test_an_absent_payload_file_is_survivable(monkeypatch, shell):
 def test_every_payload_this_module_names_exists_on_disk():
     # The one that cannot be caught at runtime: a renamed script would turn
     # into a log line on every connect and nothing else.
-    for src in em_rookpayload.SERVICE_SCRIPTS:
+    for src in (*em_rookpayload.SERVICE_SCRIPTS,
+                *em_rookpayload.POST_FS_SCRIPTS):
         assert (em_rookpayload.PAYLOADS_DIR / src).is_file(), src
 
 
 def test_the_transfers_are_md5_verified():
-    body = def_source("em_rookpayload.sync_service_scripts")
+    body = def_source("em_rookpayload._sync_scripts")
     body += def_source("em_rookpayload.sync_panel_apk")
     assert body.count("require_verify=True") == 2, \
         "a payload that lands corrupt must never replace a working one"

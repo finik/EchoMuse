@@ -393,11 +393,22 @@ system`/`Power down`; marker after a complete read; SSIDs dropped.
   never an update failure; never `Path.with_suffix` on tag names.
 - Payloads live only in `controller/device_payloads/`, each with an update
   path (`test_deploy.py`, which walks the subdirectories too). The rook
-  set — Magisk `service.d` scripts and the panel APK — syncs through
-  `em_rookpayload` on connect and on OTA, board-gated inside `sync()`;
+  set — Magisk `service.d` scripts, one `post-fs-data.d` script and the
+  panel APK — syncs through `em_rookpayload` on connect and on OTA,
+  board-gated inside `sync()`;
   `device/scripts/` symlinks into the payload dir, and `rook_panel.apk`
   is built there and never tracked. `sync_debloat` checks the `pm hide` list with
   `grep -qx`; `POST /api/devices/{id}/debloat` is required.
+- **A rook on Fire OS 5.5.6.9 mutes its own microphone at every boot**, and
+  only `post-fs-data` is early enough to stop it: Amazon's `system_server`
+  calls `amz_priv_trigger(1)` ~15s in, the privacy hardware latches, the
+  four mics read bit-exact zero, and from then on only a physical press of
+  the mute button releases it. `04-rook-privacy-guard.sh` raises the
+  driver's `priv_dis` (`shutdown_dialog_state`) before zygote exists and
+  drops it 30s after `boot_completed`. **`privacy_state` is the driver's own
+  variable, not the hardware** — `shutdown_dialog_state=1` sets it to 0 and
+  logs "turning mics on" while the mics stay silent, so never read it as
+  proof the microphone works. 5.5.6.3 does not do this (Bedroom).
 - `com.amazon.whad` is `PERSISTENT`: `pm disable` is ignored, `am force-stop`
   is a no-op, and `pm hide` leaves it running until the next reboot.
 - **All payloads reconcile on connect** (`em_reconcile.on_connect`):

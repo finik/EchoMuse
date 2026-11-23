@@ -58,17 +58,29 @@ SERVICE_SCRIPTS = {
 }
 
 SERVICE_D = "/data/adb/service.d"
+
+# post-fs-data runs before zygote, which is the whole point of the one script
+# that lives here: Amazon's framework latches the microphone off about 15
+# seconds into every boot, and the only defence is to have the driver already
+# disabled by the time it tries (04-rook-privacy-guard.sh says it in full).
+# A service.d script would be far too late.
+POST_FS_D = "/data/adb/post-fs-data.d"
+
+POST_FS_SCRIPTS = {
+    "04-rook-privacy-guard.sh": "04-rook-privacy-guard.sh",
+}
+
 APK_PAYLOAD = "rook_panel.apk"
 APK_PATH = "/system/app/RookPanel/RookPanel.apk"
+
 
 # Where magisk.img is mounted differs between boots on these units, so the
 # directory is resolved on the device rather than assumed — the same rule
 # deploy_rook.sh follows for busybox.
-_IMG_PROBE = (
-    'for d in /sbin/.core/img/.core/service.d '
-    '/sbin/.magisk/img/.core/service.d; do '
-    '[ -d "$d" ] && echo "$d" && break; done'
-)
+def _img_probe(leaf: str) -> str:
+    return (f'for d in /sbin/.core/img/.core/{leaf} '
+            f'/sbin/.magisk/img/.core/{leaf}; do '
+            f'[ -d "$d" ] && echo "$d" && break; done')
 
 
 def is_rook(device_id: str) -> bool:
@@ -108,15 +120,37 @@ async def device_md5(live, path: str) -> str | None:
 
 async def sync_service_scripts(live, device_id: str) -> None:
     """Push any service.d script whose md5 differs, to both copies."""
-    dirs = [SERVICE_D]
-    img = (await em_shell.run(live, _IMG_PROBE)).strip().splitlines()
+    await _sync_scripts(live, device_id, SERVICE_SCRIPTS, SERVICE_D)
+
+
+async def sync_post_fs_scripts(live, device_id: str) -> None:
+    """The same, for the scripts that have to run before zygote."""
+    await _sync_scripts(live, device_id, POST_FS_SCRIPTS, POST_FS_D,
+                        make_dirs=True)
+
+
+async def _sync_scripts(live, device_id: str, scripts: dict[str, str],
+                        data_dir: str, make_dirs: bool = False) -> None:
+    """
+    Push any script whose md5 differs, to both the /data/adb copy and the
+    one inside magisk.img — the two are different files and Magisk runs the
+    second, so writing only the first changes nothing at boot.
+    """
+    leaf = data_dir.rsplit("/", 1)[-1]
+    # post-fs-data.d need not exist yet: service.d always does, because
+    # deploy_rook.sh made it, but nothing has ever written here.
+    if make_dirs:
+        await em_shell.run(live, f"mkdir -p {data_dir}")
+
+    dirs = [data_dir]
+    img = (await em_shell.run(live, _img_probe(leaf))).strip().splitlines()
     if img and img[-1].startswith("/"):
         dirs.append(img[-1].strip())
     else:
-        log.info(f"[api] [{device_id}] no magisk.img service.d found — "
-                 f"writing {SERVICE_D} only")
+        log.info(f"[api] [{device_id}] no magisk.img {leaf} found — "
+                 f"writing {data_dir} only")
 
-    for src, name in SERVICE_SCRIPTS.items():
+    for src, name in scripts.items():
         data = payload(src)
         if data is None:
             continue
@@ -187,4 +221,5 @@ async def sync(live, device_id: str) -> None:
     if not is_rook(device_id):
         return
     await sync_service_scripts(live, device_id)
+    await sync_post_fs_scripts(live, device_id)
     await sync_panel_apk(live, device_id)
