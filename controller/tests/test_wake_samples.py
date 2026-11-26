@@ -138,6 +138,71 @@ def test_sample_labels_are_scoped_and_validated(fresh_db):
     assert db.get_wake_samples("dev1")[0]["label"] == "not_wake"
 
 
+def test_retention_is_bounded_per_device(fresh_db):
+    for i in range(samples.KEEP_PER_DEVICE + 3):
+        db.insert_wake_sample("dev1", {
+            "ts": i, "audio_file": samples.filename("dev1"), "kind": "candidate",
+            "score": .3, "threshold": .5,
+        })
+    rows = db.get_wake_samples("dev1", 100)
+    assert len(rows) == samples.KEEP_PER_DEVICE
+    assert rows[0]["ts"] == samples.KEEP_PER_DEVICE + 2
+
+
+def test_retention_unlinks_audio_while_its_row_still_exists(fresh_db, monkeypatch):
+    first = samples.filename("dev1")
+    assert samples.save("dev1", first, _pcm())
+    db.insert_wake_sample("dev1", {
+        "ts": 0, "audio_file": first, "kind": "candidate",
+    })
+    for i in range(1, samples.KEEP_PER_DEVICE):
+        db.insert_wake_sample("dev1", {
+            "ts": i, "audio_file": samples.filename("dev1"), "kind": "candidate",
+        })
+
+    unlink = samples.unlink
+    observed = []
+
+    def check_then_unlink(device_id, name, db_path=None):
+        row = db._conn.execute(
+            "SELECT 1 FROM wake_samples WHERE device_id = ? AND audio_file = ?",
+            (device_id, name),
+        ).fetchone()
+        observed.append(row is not None)
+        return unlink(device_id, name, db_path)
+
+    monkeypatch.setattr(samples, "unlink", check_then_unlink)
+    db.insert_wake_sample("dev1", {
+        "ts": samples.KEEP_PER_DEVICE, "audio_file": samples.filename("dev1"),
+        "kind": "candidate",
+    })
+
+    assert observed == [True]
+    assert not samples.resolve("dev1", first)
+    assert len(db.get_wake_samples("dev1", 100)) == samples.KEEP_PER_DEVICE
+
+
+def test_retention_keeps_metadata_when_audio_cannot_be_unlinked(fresh_db, monkeypatch):
+    names = []
+    for i in range(samples.KEEP_PER_DEVICE):
+        name = samples.filename("dev1")
+        names.append(name)
+        db.insert_wake_sample("dev1", {
+            "ts": i, "audio_file": name, "kind": "candidate",
+        })
+    monkeypatch.setattr(samples, "unlink", lambda *_a, **_kw: False)
+
+    with pytest.raises(OSError, match="could not remove expired wake sample"):
+        db.insert_wake_sample("dev1", {
+            "ts": samples.KEEP_PER_DEVICE,
+            "audio_file": samples.filename("dev1"), "kind": "candidate",
+        })
+
+    rows = db.get_wake_samples("dev1", 100)
+    assert len(rows) == samples.KEEP_PER_DEVICE
+    assert {row["audio_file"] for row in rows} == set(names)
+
+
 def test_delete_keeps_metadata_when_audio_cannot_be_unlinked(fresh_db, monkeypatch):
     name = samples.filename("dev1")
     assert samples.save("dev1", name, _pcm())
@@ -194,27 +259,20 @@ def test_labeling_archives_the_sample_with_its_metadata(fresh_db):
     assert meta["model"] == "hey_vanessa" and meta["score"] == .8
 
 
-def test_the_archive_outlives_the_sample_retention_prunes(fresh_db):
-    """A label is what makes a clip permanent; retention takes the rest.
-
-    The reviewable copy is bounded per device, so a labelled clip's original
-    is pruned like any other once enough arrive after it. Labelling it copied
-    it to the archive first, and nothing prunes that — which is the whole
-    point of labelling a clip you want to keep for training.
-    """
+def test_archive_survives_retention_pruning_of_the_original(fresh_db):
     name = samples.filename("dev1")
     assert samples.save("dev1", name, _pcm())
     row_id = db.insert_wake_sample("dev1", {"ts": 0, "audio_file": name, "kind": "candidate"})
     assert db.set_wake_sample_label("dev1", row_id, "not_wake")
     archived = samples.archive_dir("not_wake") / name
 
-    for i in range(1, samples.KEEP_PER_DEVICE + 5):
+    for i in range(1, samples.KEEP_PER_DEVICE + 2):
         db.insert_wake_sample("dev1", {
             "ts": i, "audio_file": samples.filename("dev1"), "kind": "candidate",
         })
 
-    assert samples.resolve("dev1", name) is None  # pruned with the rest
-    assert archived.is_file()                     # the label kept this copy
+    assert not samples.resolve("dev1", name)  # original pruned
+    assert archived.is_file()  # archived copy untouched
 
 
 def test_archive_survives_explicit_deletion_of_the_original(fresh_db):

@@ -638,18 +638,14 @@ def note_wear(device, emmc) -> None:
 def _consider_on_device_wake_sample(device, msg: dict, threshold) -> None:
     """Record either kind of on-device crossing through the same capture path."""
     try:
-        device_score = float(msg.get("score") or 0.0)
         device.wake_capture.consider(
             enabled=device.wake_clip_capture,
             minimum=device.wake_clip_min_score,
-            # Record-only treats an on-device crossing as a candidate, so
-            # its score must carry the floor test the controller score
-            # normally carries.
-            score=device_score if device.wake_record_only else None,
+            score=None,
             threshold=float(threshold or device.oww_threshold),
             model=device.oww_model,
-            device_score=device_score,
-            trigger_source=None if device.wake_record_only else "device",
+            device_score=float(msg.get("score") or 0.0),
+            trigger_source="device",
         )
     except (TypeError, ValueError):
         pass

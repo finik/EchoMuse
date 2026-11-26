@@ -120,8 +120,6 @@ async def _private_wake_turn(device: em_device.Device, ev: dict) -> None:
         # The Echo scores its own wake word and mic_stop doesn't stop that,
         # so each private wake is declined until the device can be told.
         await device.listen_close(session, "wake_off")
-    if device.wake_record_only:
-        await device.listen_close(session, "record_only")
         return
     if ev["floor"] is not None:
         # The controller cannot measure the floor from a stream it does not

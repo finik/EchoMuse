@@ -512,7 +512,6 @@ async def handle_control(ws: WebSocketServerProtocol, secure: bool = False):
             await device.push_config(wakeWordEnabled=device.wake_word_enabled)
         device.wake_clip_capture = bool(config.get("wakeClipCapture", False))
         device.wake_clip_min_score = float(config.get("wakeClipMinScore", 0.20))
-        device.wake_record_only = bool(config.get("wakeRecordOnly", False))
         device.stream_reply = bool(config.get("streamReply", False))
         device.barge_in_enabled = bool(config.get("bargeInEnabled", False))
         device.barge_threshold  = float(config.get("bargeInThreshold", 0.6))

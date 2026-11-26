@@ -572,10 +572,6 @@ async def _stream_listen(device: em_device.Device):
                 source = em_shadow.decide_wake_source(
                     device.oww_on_device, dev_wake, ctrl_hit
                 )
-                if device.wake_record_only:
-                    # Record-only: the crossing is saved below as a
-                    # candidate (trigger_source=None), never a turn.
-                    source = "none"
                 if trusted or source != "none":
                     device.wake_capture.consider(
                         enabled=device.wake_clip_capture,

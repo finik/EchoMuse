@@ -210,10 +210,6 @@ class Device:
         # default is off because these clips may contain private speech.
         self.wake_clip_capture: bool = False
         self.wake_clip_min_score: float = 0.20
-        # Record-only: score and save wake clips, but never start a turn.
-        # For collecting training data without the assistant firing (and
-        # truncating the clip) on every utterance.
-        self.wake_record_only: bool = False
         self.wake_capture: em_wake_samples.WakeCapture = em_wake_samples.WakeCapture()
         # streamReply: play a reply from HA's early streaming signal rather than
         # TTS_END (em_earlytts). Read per turn by em_esphome. Config key:

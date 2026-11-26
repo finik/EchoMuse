@@ -89,7 +89,6 @@ KINDS: dict[str, str] = {
     "wakeClipCapture": BOOL,
     "wakeClipMinScore": FLOAT,
     "wakeClipKeep": INT,
-    "wakeRecordOnly": BOOL,
 }
 
 

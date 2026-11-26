@@ -62,8 +62,6 @@ DEFAULT_DEVICE_CONFIG = {
     # Wake training samples are opt-in; candidates and triggers are saved for admin review.
     "wakeClipCapture":  False,
     "wakeClipMinScore": 0.20,
-    # Record-only training capture: save candidates, never start a turn.
-    "wakeRecordOnly":   False,
     # How many of those clips each device keeps. Retention is disk usage on
     # the controller, so the count is configurable but clamped (10-500,
     # em_wake_samples.KEEP_MIN/MAX) — 50 matches KEEP_PER_DEVICE, the default.

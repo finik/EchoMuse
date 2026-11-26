@@ -1,4 +1,4 @@
-"""Wake-word candidate audio capture, retained without a count cap.
+"""Bounded wake-word candidate audio capture.
 
 The controller already receives continuous 16 kHz mono mic frames for wake
 scoring. Keep only a short in-memory pre-roll, and write WAVs when a score
