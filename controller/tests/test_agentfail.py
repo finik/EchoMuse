@@ -17,6 +17,7 @@ _oww_stub.install()
 try:
     import em_agentfail
     import em_controller
+    import em_leds
     import em_esphome
 finally:
     _oww_stub.uninstall()
@@ -119,7 +120,7 @@ def test_an_ordinary_reply_is_played():
 
 def test_the_turn_ends_on_the_error_cue():
     # Nothing is heard, so the ring carries the whole message.
-    assert em_controller._OUTCOME_ANIM["agent_failed"] == "error_anim"
+    assert em_leds._OUTCOME_ANIM["agent_failed"] == "error_anim"
 
 
 def test_the_reply_text_is_logged_on_every_turn():

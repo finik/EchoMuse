@@ -116,6 +116,9 @@ func TestDonutResolvesByNameOnly(t *testing.T) {
 	if l.Mics.NumMics() != 4 || l.Mics.Format != S32LE || len(l.MicMutes) != 4 {
 		t.Errorf("mics %+v, mutes %q", l.Mics, l.MicMutes)
 	}
+	if got := strings.Join(l.MicADCs(), ""); got != "AB" {
+		t.Errorf("mic ADCs %q, want AB: ADC_C/D are not fitted", got)
+	}
 	if l.MuteLEDGPIO != "" {
 		t.Errorf("mute LED gpio %q on a board whose mute LED is the privacy driver's", l.MuteLEDGPIO)
 	}
@@ -551,6 +554,23 @@ func TestRookStatesTheSpotsArray(t *testing.T) {
 	}
 }
 
+func TestMicADCsAreTheMutedOnes(t *testing.T) {
+	for _, c := range []struct {
+		mutes []string
+		want  string
+	}{
+		{tlvMicMutes, "ABCD"},
+		{nil, "ABCD"}, // none stated: the old four
+		{[]string{"ADC_A Left Mute", "ADC_A Right Mute"}, "A"},
+		{[]string{"Mic Mute"}, "ABCD"},
+	} {
+		l := &Layout{MicMutes: c.mutes}
+		if got := strings.Join(l.MicADCs(), ""); got != c.want {
+			t.Errorf("%q: %q, want %q", c.mutes, got, c.want)
+		}
+	}
+}
+
 func TestRookAddressesTwoConvertersOnly(t *testing.T) {
 	want := []string{
 		"ADC_A Left Mute", "ADC_A Right Mute",
@@ -582,5 +602,22 @@ func TestRookHasNoHCINodeAndNoTuning(t *testing.T) {
 	// The mute LED is Amazon's privacy driver's, as on donut, not a GPIO.
 	if Rook.Hardware.MuteLEDGPIO != "" {
 		t.Errorf("mute LED gpio %q: the privacy driver owns this LED", Rook.Hardware.MuteLEDGPIO)
+	}
+}
+
+// The canceller frame divides the 1280-sample wake chunk (aec.ValidFrame
+// takes the same set and falls back to 1280 on anything else, which would
+// silently undo a board's measured choice). Donut's 160 is measured
+// (2026-11-21: 11 of 12 barge-ins at 3 m against 4 of 8 at 1280).
+func TestEveryBoardStatesAnAllowedAECFrame(t *testing.T) {
+	for _, b := range Known {
+		switch f := b.Hardware.Mics.AECFrame; f {
+		case 0, 160, 320, 640, 1280:
+		default:
+			t.Errorf("%s: AECFrame %d is not 0, 160, 320, 640 or 1280", b.ID, f)
+		}
+	}
+	if f := donutMics.AECFrame; f != 160 {
+		t.Errorf("donut's canceller frame is %d, measured best at 160", f)
 	}
 }

@@ -926,14 +926,19 @@ function StatBar({ label, pct, text }) {
 
 
 
-function LedRing({ state, size = 120 }) {
+// `flash` pulses the drawn ring in the violet Identify uses (#860), so the
+// picture flashes in step with the real Echo's ring. The colour lives here with
+// the rest of the ring's literal colours: it is the LED's own, not chrome.
+function LedRing({ state, size = 120, flash = false }) {
+  const flashColor = flash ? '#9646ff' : null;
   const cx = size / 2, cy = size / 2, r = size * 0.38;
   const stateKey = state?.key || 'idle';
   const stateColor = state?.dot || '#aaaaaa';
   const isPending = stateKey === 'pending';
   const isOffline = stateKey === 'offline';
 
-  const ledColor = isPending ? '#c8c8c8'
+  const ledColor = flashColor ? flashColor
+                 : isPending ? '#c8c8c8'
                  : isOffline ? '#d4703a'
                  : stateKey === 'muted' ? '#c04040'
                  : stateKey === 'speaking' ? '#4080d0'
@@ -941,7 +946,7 @@ function LedRing({ state, size = 120 }) {
                  : stateKey === 'thinking' ? '#a08020'
                  : '#3a4a30';
 
-  const shouldPulse = isPending || isOffline;
+  const shouldPulse = isPending || isOffline || !!flashColor;
   const circumference = 2 * Math.PI * (size * 0.38);
   const segLen = circumference / 12 * 0.72;
   const gapLen = circumference / 12 * 0.28;
@@ -973,8 +978,9 @@ function LedRing({ state, size = 120 }) {
           stroke={ledColor} strokeWidth={size*0.045}
           strokeDasharray={`${segLen} ${gapLen}`}
           transform={`rotate(-90 ${cx} ${cy})`}
-          filter={stateKey !== 'idle' ? `url(#glow-${size})` : undefined}
-          style={shouldPulse ? { animation: 'ledpulse 1.8s ease-in-out infinite' } : undefined}
+          filter={stateKey !== 'idle' || flashColor ? `url(#glow-${size})` : undefined}
+          style={flashColor ? { animation: 'em-identify 0.6s ease-in-out infinite' }
+               : shouldPulse ? { animation: 'ledpulse 1.8s ease-in-out infinite' } : undefined}
         />
         <circle cx={cx} cy={cy} r={r} fill="none"
           stroke="#141414" strokeWidth={size*0.065}
@@ -1124,16 +1130,17 @@ function turnSegments(t) {
   return { listen, transcribe, respond, shown: listen + transcribe + respond };
 }
 
-function WakeSampleReview({ deviceId, isAdmin }) {
+function WakeSampleReview({ deviceId, isAdmin, keep }) {
   const [samples, setSamples] = useState([]);
   const [playing, setPlaying] = useState(null);
+  const [zipError, setZipError] = useState('');
   const audioRef = useRef(null);
   const urlsRef = useRef({});
   const mono = "var(--font-mono)";
 
   const load = async () => {
     if (!isAdmin) return;
-    try { setSamples(await API.get(`/api/devices/${deviceId}/wake-samples?limit=50`) || []); }
+    try { setSamples(await API.get(`/api/devices/${deviceId}/wake-samples?limit=${keep ?? 50}`) || []); }
     catch {}
   };
   useEffect(() => {
@@ -1145,7 +1152,7 @@ function WakeSampleReview({ deviceId, isAdmin }) {
       Object.values(urlsRef.current).forEach(URL.revokeObjectURL);
       urlsRef.current = {};
     };
-  }, [deviceId, isAdmin]);
+  }, [deviceId, isAdmin, keep]);
 
   const sampleUrl = async sample => {
     if (urlsRef.current[sample.id]) return urlsRef.current[sample.id];
@@ -1188,10 +1195,29 @@ function WakeSampleReview({ deviceId, isAdmin }) {
     const a = document.createElement('a'); a.href = url;
     a.download = `wake-sample-${sample.id}.wav`; a.click();
   };
+  // One archive of every retained sample, grouped one folder per label —
+  // API.blob for the Bearer header, and a late revoke because the zip is too
+  // big to cache in urlsRef for a button pressed once in a while.
+  const downloadZip = async () => {
+    setZipError('');
+    try {
+      const url = URL.createObjectURL(await API.blob(
+        `/api/devices/${deviceId}/wake-samples/zip`));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `wake-samples-${deviceId}.zip`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    } catch (e) { setZipError(e.error || e.message || 'Could not download the samples'); }
+  };
 
   if (!isAdmin || !samples.length) return null;
   return <div style={{ marginTop: 'var(--space-8)', borderTop: '1px solid var(--track)', paddingTop: 'var(--space-6)' }}>
-    <div className="em-label" style={{ marginBottom: 'var(--space-4)' }}>Wake-word samples · newest 50</div>
+    <div className="em-label" style={{ marginBottom: 'var(--space-4)', display: 'flex', alignItems: 'center' }}>
+      <span style={{ flex: 1 }}>Wake-word samples · newest {keep ?? 50}</span>
+      {zipError && <span role="alert" style={{ color: 'var(--error)', marginRight: 'var(--space-4)' }}>{zipError}</span>}
+      <button onClick={downloadZip} title="Download every retained sample as one ZIP, grouped by label" style={{ background: 'none', border: 0, color: 'var(--text2)', cursor: 'pointer' }}>⤓ all (.zip)</button>
+    </div>
     <div style={{ maxHeight: 220, overflowY: 'auto' }}>
       {samples.map(sample => <div key={sample.id} style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-4)', padding: 'var(--space-2) var(--space-1)', borderBottom: '1px solid var(--hairline)', fontFamily: mono, fontSize: 'var(--fs-sm)' }}>
         <span style={{ color: 'var(--muted)', minWidth: '16ch', flexShrink: 0, whiteSpace: 'nowrap' }}>{new Date(sample.ts * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
@@ -1208,7 +1234,7 @@ function WakeSampleReview({ deviceId, isAdmin }) {
   </div>;
 }
 
-function TurnObservability({ turns, deviceId, deviceLabel, recordingsOn, nearMisses, stateLabel, stateColor, isAdmin }) {
+function TurnObservability({ turns, deviceId, deviceLabel, recordingsOn, nearMisses, stateLabel, stateColor, isAdmin, keep }) {
   const [hover, setHover] = useState(null); // index into `recent`
   const mono = "var(--font-mono)";
 
@@ -1382,7 +1408,7 @@ function TurnObservability({ turns, deviceId, deviceLabel, recordingsOn, nearMis
           })()}
         </div>
       )}
-      <WakeSampleReview deviceId={deviceId} isAdmin={isAdmin}/>
+      <WakeSampleReview deviceId={deviceId} isAdmin={isAdmin} keep={keep}/>
     </div>
   );
 }
@@ -1596,6 +1622,8 @@ function Detail({ device, token, onClose, onApprove, isAdmin, globalConfig, onDe
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [pairing, setPairing] = useState(false);
+  const [identifying, setIdentifying] = useState(false);
+  const [identifyNote, setIdentifyNote] = useState('');
   const [debloating, setDebloating] = useState(false);
   const [assets, setAssets] = useState(null);
   const [installing, setInstalling] = useState(false);
@@ -1717,6 +1745,24 @@ function Detail({ device, token, onClose, onApprove, isAdmin, globalConfig, onDe
       await API.post(`/api/devices/${device.device_id}/pair`, {});
     } catch(e) { alert(e.error || 'Pairing failed'); }
     setTimeout(() => setPairing(false), 15000);
+  }
+
+  async function doIdentify() {
+    // Flashes this Echo's whole ring for 30s (#860) so a row can be matched to
+    // the device in front of you. The firmware takes it above everything else,
+    // muted or mid-turn included. The controller refuses with a reason only
+    // when the Echo is offline or its firmware lacks identify_ring, and the
+    // reason is shown, never swallowed: a button that appears to work and
+    // lights nothing is worse than none.
+    setIdentifying(true);
+    setIdentifyNote('');
+    try {
+      const r = await API.post(`/api/devices/${device.device_id}/identify`, {});
+      setTimeout(() => setIdentifying(false), (r.seconds || 30) * 1000);
+    } catch(e) {
+      setIdentifyNote(e.error || 'Identify failed');
+      setIdentifying(false);
+    }
   }
 
   async function doDebloat() {
@@ -2036,7 +2082,7 @@ function Detail({ device, token, onClose, onApprove, isAdmin, globalConfig, onDe
         {/* Header */}
         <div className="em-modal-head" style={{ background: 'linear-gradient(180deg,var(--card),var(--bg))', borderBottom: '1px solid var(--border-hard)', padding: 'var(--space-10) var(--space-12) 0', boxShadow: '0 1px 0 var(--sheen) inset' }}>
           <div className="em-modal-headrow" style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-10)', marginBottom: 'var(--space-8)' }}>
-            <LedRing state={state} size={72}/>
+            <LedRing state={state} size={72} flash={identifying}/>
             <div style={{ flex: 1, minWidth: 0 }}>
               {renaming ? (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-4)' }}>
@@ -2080,6 +2126,14 @@ function Detail({ device, token, onClose, onApprove, isAdmin, globalConfig, onDe
               <div className="em-on-dark" style={{ background: 'linear-gradient(160deg,var(--lcd-face),var(--lcd-deep))', border: '1px solid var(--lcd-line)', borderRadius: 'var(--radius-md)', padding: '5px 12px', boxShadow: 'inset 0 1px 3px rgba(0,0,0,0.5)' }}>
                 <span style={{ fontFamily: "var(--font-mono)", fontSize: 'var(--fs-md)', color: state.lcd, textShadow: `0 0 8px color-mix(in srgb, ${state.dot} 53%, transparent)`, letterSpacing: 'var(--tracking-text)' }}>{state.label.toUpperCase()}</span>
               </div>
+              {isAdmin && device.approved && device.connected && !confirmDelete && (
+                <span title={!device.identifyRingCapable ? 'This firmware cannot flash its ring on request'
+                              : 'Flash this Echo\u2019s ring for 30 seconds so you can find it'}>
+                  <Pill small disabled={identifying || !device.identifyRingCapable} onClick={doIdentify}>
+                    {identifying ? 'Flashing\u2026' : 'Identify'}
+                  </Pill>
+                </span>
+              )}
               {isAdmin && !confirmDelete && (
                 <CircleButton onClick={() => setConfirmDelete(true)} title="Delete device" color="var(--error)">🗑</CircleButton>
               )}
@@ -2093,6 +2147,11 @@ function Detail({ device, token, onClose, onApprove, isAdmin, globalConfig, onDe
               <CircleButton onClick={onClose} title="Close">×</CircleButton>
             </div>
           </div>
+          {identifyNote && (
+            <div role="status" style={{ fontFamily: "var(--font-mono)", fontSize: 'var(--fs-xs)', color: 'var(--warn)', marginBottom: 'var(--space-4)' }}>
+              {identifyNote}
+            </div>
+          )}
           {/* What deleting leaves behind in Home Assistant (#375). Full width
               and under the header row, not beside Confirm: a sentence that
               fits next to a button is not read, and the port it names is the
@@ -2406,6 +2465,7 @@ function Detail({ device, token, onClose, onApprove, isAdmin, globalConfig, onDe
                     stateLabel={state.label.toUpperCase()}
                     stateColor={state.lcd}
                     isAdmin={isAdmin}
+                    keep={cfgEff.wakeClipKeep}
                   />
                 </Panel>
               </div>
@@ -2474,6 +2534,10 @@ function Detail({ device, token, onClose, onApprove, isAdmin, globalConfig, onDe
                 bleConnectCapable={!device.connected || !!device.bleConnectCapable}
                 blePanel={device.connected && device.bleConnectCapable
                   ? <BleProxyKey deviceId={device.device_id} status={device.bleProxy} isAdmin={isAdmin}/>
+                  : null}
+                sshPanel={device.sshCapable
+                  ? <SshAccess deviceId={device.device_id} status={device.ssh}
+                      own={device.config || {}} isAdmin={isAdmin}/>
                   : null}
                 mixCapable={!device.connected || !!device.audioMixCapable}
                 holdCapable={!device.connected || !!device.buttonHoldCapable}
@@ -2989,6 +3053,8 @@ function Card({ device, onClick }) {
 //   client.push(path, Uint8Array, onProgress?)
 //   client.pull(path)   -> Uint8Array
 //   client.close()
+const ADB_AUTH_TIMEOUT_MS = 20000;
+
 const _ADB = (() => {
   // Module cache — loaded once on first requestDevice() call.
   let _mods = null;
@@ -2996,15 +3062,24 @@ const _ADB = (() => {
   async function _load(logFn) {
     if (_mods) return _mods;
     logFn('Loading ADB library from esm.sh…');
-    const [webUsbMod, adbMod] = await Promise.all([
+    // Every module pins @yume-chan/adb to 2.1.0: credential-web declares
+    // ^2.1.0, and an unpinned bundle pulls 2.6.x beside ours (#1206, where a
+    // mixed copy broke the RSA key path).
+    const [webUsbMod, adbMod, credMod] = await Promise.all([
       import('https://esm.sh/@yume-chan/adb-daemon-webusb@2.1.0?bundle&deps=@yume-chan/adb@2.1.0'),
       import('https://esm.sh/@yume-chan/adb@2.1.0?bundle'),
+      import('https://esm.sh/@yume-chan/adb-credential-web@2.1.0?bundle&deps=@yume-chan/adb@2.1.0'),
     ]);
     _mods = {
       manager:       webUsbMod.AdbDaemonWebUsbDeviceManager,
       Transport:     adbMod.AdbDaemonTransport,
       Adb:           adbMod.Adb,
       defaultAuths:  adbMod.ADB_DEFAULT_AUTHENTICATORS,
+      // The browser's ADB key, kept in IndexedDB so it is the same key on
+      // every visit. adb 2.1.0 requires a store: without one, any adbd that
+      // asks for a key (FireOS with ro.adb.secure=1) crashed the step on
+      // credentialStore.iterateKeys(). TWRP never asks, which hid it.
+      credentialStore: new credMod.default('EchoMuse'),
     };
     logFn('ADB library loaded.');
     return _mods;
@@ -3109,7 +3184,7 @@ const _ADB = (() => {
       const blocked = webUsbBlocked();
       if (blocked) throw new Error(`${blocked.why} ${blocked.fix}`);
 
-      const { manager, Transport, Adb, defaultAuths } = await _load(logFn);
+      const { manager, Transport, Adb, defaultAuths, credentialStore } = await _load(logFn);
 
       // Release any previous connection — calling connect() on an already-claimed
       // interface hangs indefinitely. This happens on retry after a reboot.
@@ -3128,11 +3203,25 @@ const _ADB = (() => {
       const connection = await usbDevice.connect();
 
       logFn('Authenticating ADB…');
-      const transport = await Transport.authenticate({
-        serial:         usbDevice.serial ?? 'echomuse',
-        connection,
-        authenticators: defaultAuths,
-      });
+      // An adbd that does not know this browser's key waits forever: the Echo
+      // has no screen to accept it. firebreak (since 2026-11-11) locks rooted
+      // FireOS to the key of the computer that unlocked it, so this is the
+      // normal case on Android. TWRP accepts any key, and the emOS flow needs
+      // nothing else.
+      let authTimer;
+      const transport = await Promise.race([
+        Transport.authenticate({
+          serial:         usbDevice.serial ?? 'echomuse',
+          connection,
+          credentialStore,
+          authenticators: defaultAuths,
+        }),
+        new Promise((_, reject) => {
+          authTimer = setTimeout(() => reject(new Error(
+            'The Echo did not accept this browser’s ADB key. Start it in TWRP (`firebreak twrp`) and connect again.'
+          )), ADB_AUTH_TIMEOUT_MS);
+        }),
+      ]).finally(() => clearTimeout(authTimer));
       logFn('ADB authenticated.');
 
       const adb = new Adb(transport);
@@ -9611,7 +9700,7 @@ const STAGE_MONO = "var(--font-mono)";
 // be silently wrong.
 const CONFIG_SECTIONS = {
   "playback": ["eqBands", "eqLoudness", "duckDb", "responseLevel", "limiterEnabled", "limiterThreshold", "limiterRelease", "bassGuardEnabled", "bassGuardDb", "streamReply", "volumeButtonSound"],
-  "wakeword": ["owwModel", "owwThreshold", "owwSpeexNs", "bargeInEnabled", "bargeInThreshold", "wakeArbitrationMs", "owwOnDevice", "wakeSound", "wakeSoundLevel", "wakeClipCapture", "wakeClipMinScore", "wakeRecordOnly"],
+  "wakeword": ["owwModel", "owwThreshold", "owwSpeexNs", "bargeInEnabled", "bargeInThreshold", "wakeArbitrationMs", "owwOnDevice", "wakeSound", "wakeSoundLevel", "wakeClipCapture", "wakeClipMinScore", "wakeClipKeep", "wakeRecordOnly"],
   "microphones": ["adcMicpga", "adcDigitalGain", "micGainDb", "beamformingEnabled", "beamAngle", "wakeMic", "aecEnabled", "aecDelayMs", "aecTailMs", "aecRefSource", "nsAsr", "saveUtterances"],
   "ring": ["ledScene", "ledListenColor", "ledThinkColor", "remoteVolumeArc", "meterAttack", "meterDecay", "meterFloor", "meterGamma", "meterRef", "meterCurve"],
   "advanced": ["agcEnabled", "vadThreshold", "vadSpeechMs", "vadSilenceMs", "buttonSingleTapEvent", "buttonMultiTapMs", "consolePassword", "consoleTimeoutMin", "controllerEndpoints"],
@@ -9632,6 +9721,9 @@ Object.entries(CONFIG_SECTIONS).forEach(([sid, keys]) => {
 // Mirror of em_config_sections.STATE_KEYS — always the device's own,
 // never fleet-inherited, whatever the section scoping says.
 const STATE_KEYS = ['startupVolume'];
+// Mirror of em_config_sections.DEVICE_KEY_DEFAULTS — one Echo's own, never
+// the fleet's: off unless set on that Echo.
+const DEVICE_KEY_DEFAULTS = { sshEnabled: false, sshAuthorizedKeys: '' };
 
 // Effective config = fleet, with the device's own values layered over it for
 // the sections it overrides. This must FILTER rather than blind-merge
@@ -9647,6 +9739,7 @@ function effectiveConfig(globalConfig, device) {
     const sec = KEY_SECTION[k];
     if ((sec && secs.includes(sec)) || STATE_KEYS.includes(k)) out[k] = own[k];
   });
+  Object.entries(DEVICE_KEY_DEFAULTS).forEach(([k, d]) => { out[k] = own[k] ?? d; });
   return out;
 }
 
@@ -9781,7 +9874,8 @@ function DeviceConfigForm({ config, onChange, disabled, sections, onScopeChange,
                             stockSoundCapable = false,
                             wakeMicCapable = true,
                             sendspinCapable = true, sendspinPanel = null,
-                            bleConnectCapable = true, blePanel = null }) {
+                            bleConnectCapable = true, blePanel = null,
+                            sshPanel = null }) {
   // emosFleet defaults TRUE for the same reason the capability props above do,
   // and for one more: it gates the console password, which is emOS-only, and
   // disabling a setting because we do not KNOW the fleet has an emOS device
@@ -10165,6 +10259,10 @@ function DeviceConfigForm({ config, onChange, disabled, sections, onScopeChange,
               <Slider label="Minimum sample score" sub="lower catches more near-misses, but more ordinary speech too"
                 disabled={onDeviceMode(config) !== 'off'}
                 value={config.wakeClipMinScore ?? 0.20} min={0.05} max={0.95} step={0.01} formatValue={v => v.toFixed(2)} onChange={v => set('wakeClipMinScore', v)}/>
+              <Slider label="Clips kept per device" sub="how many captured clips are kept for review — oldest are pruned as new ones arrive"
+                disabled={onDeviceMode(config) !== 'off'}
+                value={config.wakeClipKeep ?? 50} min={10} max={500} step={10} unit="clips"
+                formatValue={v => Math.round(v)} onChange={v => set('wakeClipKeep', Math.round(v))}/>
               <Toggle label="Record only — never wake"
                 sub="saves training clips above the sample score and never starts a turn"
                 disabled={onDeviceMode(config) !== 'off'}
@@ -10455,6 +10553,13 @@ function DeviceConfigForm({ config, onChange, disabled, sections, onScopeChange,
             disabled={!emosFleet}
             onChange={v => set('consoleTimeoutMin', v)}/>
         </div>
+        {subHeader('SSH')}
+        <div style={{ ...inputStyle }}>
+          {/* Per Echo, never fleet: the fleet view says where it lives. */}
+          {sshPanel || <div style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-sm)', color: 'var(--muted)' }}>
+            {scoped ? 'Needs emOS on this Echo, with an image that includes SSH.' : 'Turned on per Echo, in that Echo\'s config.'}
+          </div>}
+        </div>
         {subHeader('Controller address')}
         <div style={{ ...inputStyle }}>
           <ControllerEndpointsField readOnly={scoped || disabled}
@@ -10560,6 +10665,61 @@ function BleProxyKey({ deviceId, status, isAdmin }) {
         </div>
       )}
       {key && <div style={{ color: 'var(--muted)', fontSize: 'var(--fs-sm)' }}>Home Assistant asks for this on the BT Proxy device. Anyone with it can use this Echo's connections.</div>}
+      {error && <div style={{ color: 'var(--error)' }}>{error}</div>}
+    </div>
+  );
+}
+
+// SshAccess: emOS's SSH server for ONE Echo. Saved on its own, not with
+// "Push config": the keys are this Echo's, never the fleet's
+// (em_config_sections.DEVICE_KEYS). The status line is what the Echo
+// REPORTS (listening on 22, host key fingerprint), never the setting.
+function SshAccess({ deviceId, status, own, isAdmin }) {
+  const mono = "var(--font-mono)";
+  const [on, setOn] = useState(!!own.sshEnabled);
+  const [keys, setKeys] = useState(own.sshAuthorizedKeys || '');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [saved, setSaved] = useState(false);
+  const dirty = on !== !!own.sshEnabled || keys !== (own.sshAuthorizedKeys || '');
+
+  const save = async () => {
+    setBusy(true); setError(''); setSaved(false);
+    try {
+      const r = await API.post(`/api/devices/${deviceId}/ssh`, { enabled: on, authorized_keys: keys });
+      setKeys(r.authorized_keys);  // normalised, as stored
+      setSaved(true);
+    } catch (e) {
+      setError(e.error || e.message || 'Could not save');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  let line = 'Waiting for the Echo';
+  if (status) line = status.listening ? 'Listening on port 22' : 'Not listening';
+  return (
+    <div style={{ fontFamily: mono, fontSize: 'var(--fs-md)', color: 'var(--text2)', display: 'flex', flexDirection: 'column', gap: 'var(--space-4)', minWidth: 0 }}>
+      <Toggle label="SSH" disabled={!isAdmin}
+        sub="root login with the keys below; runs even when EchoMuse does not"
+        value={on} onChange={setOn}/>
+      <label style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-2)', minWidth: 0 }}>
+        <span style={{ color: 'var(--muted)', fontSize: 'var(--fs-sm)' }}>Public keys (ssh-ed25519, one per line)</span>
+        <textarea value={keys} disabled={!isAdmin} rows={3} spellCheck={false}
+          onChange={e => setKeys(e.target.value)}
+          placeholder="ssh-ed25519 AAAA… you@laptop"
+          style={{ fontFamily: mono, fontSize: 'var(--fs-sm)', width: '100%', boxSizing: 'border-box', resize: 'vertical' }}/>
+      </label>
+      <div>{line}</div>
+      {status && status.hostKey && (
+        <div style={{ color: 'var(--muted)', fontSize: 'var(--fs-sm)', wordBreak: 'break-all' }}>
+          Host key {status.hostKey}
+        </div>
+      )}
+      {isAdmin && dirty && (
+        <div><Pill small disabled={busy} onClick={save}>{busy ? 'Saving…' : 'Save SSH'}</Pill></div>
+      )}
+      {saved && !dirty && <div style={{ color: 'var(--muted)', fontSize: 'var(--fs-sm)' }}>Saved</div>}
       {error && <div style={{ color: 'var(--error)' }}>{error}</div>}
     </div>
   );
@@ -11077,6 +11237,8 @@ function SettingsPanel({ globalConfig, onGlobalConfigChange, onClose, username, 
                 Admins approve devices, change config and can open a root shell to any device.
                 Read-only accounts see status only. An account with an HA badge gets its sign-in
                 from Home Assistant; its ROLE is still set here and never overwritten by a login.
+                An account marked SSO signs in through your identity provider and its role follows
+                its group membership there, so it is changed in the provider, not here.
                 The last admin cannot be demoted.
               </div>
               {(users || []).map(u => (
@@ -11085,12 +11247,14 @@ function SettingsPanel({ globalConfig, onGlobalConfigChange, onClose, username, 
                   <div style={{ flex:1 }}>
                     <div style={{ fontFamily:"var(--font-sans)", fontSize:'var(--fs-lg)' }}>{u.username}</div>
                     <div style={{ fontFamily:"var(--font-mono)", fontSize:'var(--fs-sm)', color:'var(--muted)' }}>
-                      {u.role}{u.ha_linked ? ' · HA-linked' : ''}
+                      {u.role}{u.ha_linked ? ' · HA-linked' : ''}{u.oidc_linked ? ' · SSO · role from group' : ''}
                     </div>
                   </div>
-                  {u.role === 'admin'
-                    ? <Pill onClick={() => setUserRole(u.id, 'readonly')}>Demote to read-only</Pill>
-                    : <Pill accent onClick={() => setUserRole(u.id, 'admin')}>Promote to admin</Pill>}
+                  {u.oidc_linked
+                    ? null
+                    : u.role === 'admin'
+                      ? <Pill onClick={() => setUserRole(u.id, 'readonly')}>Demote to read-only</Pill>
+                      : <Pill accent onClick={() => setUserRole(u.id, 'admin')}>Promote to admin</Pill>}
                 </div>
               ))}
               {!users && !usersMsg && <div className="help">Loading…</div>}

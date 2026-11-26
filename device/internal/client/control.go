@@ -130,6 +130,7 @@ type ControlClient struct {
 	refusedCallback       StateCallback
 	configAppliedCallback ConfigAppliedCallback
 	playCueCallback       func(string)
+	identifyCallback      StateCallback
 	sendspinTokenCallback func() map[string]any
 	volumeSetCallback     VolumeSetCallback
 	beamLockCallback      BeamLockCallback
@@ -200,6 +201,7 @@ func (c *ControlClient) OnPending(cb StateCallback)               { c.pendingCal
 func (c *ControlClient) OnRefused(cb StateCallback)               { c.refusedCallback = cb }
 func (c *ControlClient) OnConfigApplied(cb ConfigAppliedCallback) { c.configAppliedCallback = cb }
 func (c *ControlClient) OnPlayCue(cb func(string))                { c.playCueCallback = cb }
+func (c *ControlClient) OnIdentify(cb StateCallback)              { c.identifyCallback = cb }
 func (c *ControlClient) OnVolumeSet(cb VolumeSetCallback)         { c.volumeSetCallback = cb }
 func (c *ControlClient) OnBeamLock(cb BeamLockCallback)           { c.beamLockCallback = cb }
 func (c *ControlClient) OnSpeakerFlush(cb StateCallback)          { c.speakerFlushCallback = cb }
@@ -909,6 +911,22 @@ func (c *ControlClient) connect(ctx context.Context, server *discovery.ServerInf
 						}
 					}
 				}
+				// SSH, the same way: files for init. Keys before the flag, so
+				// turning both on in one push never finds the flag first.
+				if msg.SSHAuthorizedKeys != nil {
+					if changed, err := config.WriteSSHKeys(*msg.SSHAuthorizedKeys); err != nil {
+						log.Printf("[control] SSH keys refused: %v", err)
+					} else if changed {
+						log.Printf("[control] SSH keys updated")
+					}
+				}
+				if msg.SSHEnabled != nil {
+					if changed, err := config.WriteSSHEnabled(*msg.SSHEnabled); err != nil {
+						log.Printf("[control] SSH: %v", err)
+					} else if changed {
+						log.Printf("[control] SSH %s", map[bool]string{true: "on", false: "off"}[*msg.SSHEnabled])
+					}
+				}
 				snap := cfg.Snapshot() // read back under the config lock
 				log.Printf("[control] Config applied: vad_threshold=%.4f oww_threshold=%.2f",
 					snap.VadThreshold, snap.OwwThreshold)
@@ -1011,6 +1029,14 @@ func (c *ControlClient) connect(ctx context.Context, server *discovery.ServerInf
 			}
 			if err := json.Unmarshal(raw, &cueMsg); err == nil && c.playCueCallback != nil {
 				c.playCueCallback(cueMsg.Cue)
+			}
+
+		case "identify":
+			// "Which Echo is this?" from the dashboard: the device takes the
+			// whole ring for a fixed time of its own (identify_ring). No payload
+			// and no duration, so a controller cannot hold the ring open.
+			if c.identifyCallback != nil {
+				c.identifyCallback()
 			}
 
 		case "sendspin_token_request":
@@ -1330,6 +1356,12 @@ func capabilities() []string {
 	// a controller announcing the same feature, and only while
 	// bleProxyConnections is on.
 	//
+	// "identify_ring": this firmware handles the identify message (#860) by
+	// taking the whole ring for 30 s, above turns, replies, the mute ring and
+	// the volume arc. There is no fallback on a firmware without it: the
+	// dashboard shows the control disabled. The mute button's own LED is a
+	// separate GPIO and keeps showing mute.
+	//
 	// "sendspin": this firmware can be a Sendspin player (internal/sendspin),
 	// switched by sendspinEnabled. Whether it is running, and paired, is the
 	// sendspin status, for the aec_hw_ref reason.
@@ -1337,7 +1369,7 @@ func capabilities() []string {
 		"oww_shadow", "oww_trigger", "button_hold", "audio_mix",
 		"aec_hw_ref", "oww_local_only", "output_chain", "wake_cue", "volume_cue", "remote_volume_arc",
 		"response_level", "wake_mic", "pairing",
-		"wake_word_off", "sendspin", "ble_connect"}
+		"wake_word_off", "sendspin", "identify_ring", "ble_connect"}
 	if MicUnavailable() == "" {
 		caps = append(caps, "mic")
 	}
@@ -1349,6 +1381,9 @@ func capabilities() []string {
 	}
 	if thermalReadable() {
 		caps = append(caps, "thermal")
+	}
+	if sshAvailable() {
+		caps = append(caps, "ssh")
 	}
 	return caps
 }

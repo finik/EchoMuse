@@ -103,6 +103,18 @@ below); the diagram is the path the chosen one takes.
 
 Note the real buffer cadence: GoTinyAlsa's `GetAudioStream` reads the whole ALSA buffer per chunk (PeriodSize 512 × PeriodCount 5), so the mic pipeline runs on **160ms batches of 2560 samples**, not single 32ms periods. Anything assuming 512-sample buffers must handle multiples (this silently disabled AEC for four releases — see `aec.Process`).
 
+- **2026-11-06: the beamformer had the same bug.** `Process` decoded only the
+  first 512 frames of each 2560-frame batch and stepped its smoothers, baseline
+  and lock-back ring once per call, so it analysed 32ms of every 160ms and
+  every time constant ran 5x long: lock-back window 10.24s (meant 2.05s),
+  top-8 burst 1.28s (meant 256ms), warm-up 16s (meant 3.2s). A loud voice
+  elsewhere in the room up to ~10s before the wake word could win the lock.
+  It now analyses every 512-frame period in whatever it is handed, carrying a
+  partial one over (`TestAnalysisIndependentOfBufferSize`). Same change:
+  `angle` in auto mode was the loudest smoothed direction, not the locked
+  mic, so the LED arc could point away from the audio. Found by an external
+  review (Codex) of the mic pipeline.
+
 The always-on wake stream (`mic_start` without `lock_mic`) is **ungated and AGC-free**: every 32ms period is sent continuously (batched into 80ms frames) so openwakeword scores an uninterrupted stream, and no adaptive gain state can drift with room noise. The VAD gate and AGC apply only to bounded `lock_mic` turn streams (button-triggered), which get a fresh `ResetAGC()` per stream.
 
 - **Beamformer** (`internal/beamformer/`) — selects the perimeter mic with the highest onset energy ratio (fast/slow EWMA) at voice turn start, then locks for the duration. Its `extractChannel` also applies the fixed mic gain (`micGainDb`, default +24dB) against the full 24-bit sample before quantising to S16 — captured speech sits at ~−70dBFS, so gain must happen pre-truncation to recover real resolution. `vadThreshold` stays in pre-gain units (the device scales it by the gain internally). **It is a selector, not a summing beamformer, and that is settled — do not propose delay-and-sum.** A frequency-domain implementation (exact FFT phase shifts, no interpolation artefacts) exists in `device/tools/bf_capture` and was measured as only marginally better than mic selection. The reason is the 72mm aperture, not the code: diffuse-field noise coherence is 0.84–0.99 below 1.5kHz where speech energy lives, so a sum has almost nothing uncorrelated to cancel, and 36mm adjacent spacing puts spatial aliasing at 4.76kHz — a working window of roughly 2–4.7kHz. Superdirective/differential beamforming is the only class that works at this aperture and it trades against white-noise gain (20dB+ amplification of sensor self-noise) on unmatched capsules across four ADCs. Full derivation and the coherence table are in SETUP.md's mic-array section (SETUP.md is the architecture reference; the chronological log is JOURNAL.md, the rooting prerequisites docs/rooting.md). **Far-field reach is therefore not a beamforming problem here** — it is room noise floor, distance and placement; the single-channel levers (`nsAsr`, wake model) are the ones that exist. **Reopened by Wil on 2026-10-14** for superdirective, with the metric
@@ -250,6 +262,36 @@ The always-on wake stream (`mic_start` without `lock_mic`) is **ungated and AGC-
   per mic, form fixed directional beams and score the wake word per beam or
   best stream; none uses one raw mic or a plain sum. Tooling for the capture:
   `device/tools/capture_session` with the bench raw tap.
+- **2026-11-10, the barge bench was optimistic** (offline, em-diag
+  `fable-2026-11-10-barge-parity`). The real barge captures of 11-06
+  (run0/1/3, never replayed before) score centre mic + post-filter + the
+  echo-null beam at 0.25-0.50 recall, against 0.83-0.91 on the bench's mixes,
+  because `listen_bench` sums a silent-room voice into a reply capture. Also
+  found: `quiet_bench` scored one frame phase, not eight; `data.go` falls back
+  to `ProcessMicsWithRef` with no log when `ProcessMicsAllWithRef` returns nil;
+  the bench build reads `echonull.bin`/`postfilter` from
+  `/data/local/etc/echomuse/`, not `/data/local/tmp`.
+- **2026-11-11, why fixed beams cost quiet wakes** (offline,
+  `fable-2026-11-11-beams`). Every beam steered by a plane-wave model, at any
+  diagonal loading from 0.01 to 1.0 (near delay-and-sum), loses 10-14 dB of
+  the talker at 2-7 kHz against the centre mic: a talker at 1 m is not an
+  in-plane plane wave at a 36 mm ring, so seven mics sum with the wrong
+  phases. It is steering mismatch, not the echo null. Beams steered by a
+  transfer function learnt from the talker's own wakes hold 2-4 dB. Geometry:
+  `null_bench` azimuth = label angle - 90 deg, so `echonull-135` points at
+  7:30. Picking a beam by steered power is useless while the Echo plays
+  (0.04-0.21 recall).
+- **2026-11-11, a union of 2-3 fixed beams, one wake scorer each, fire on
+  any** (same runs, plus `fable-2026-11-11-frontend`). Barge recall with the
+  streams chosen on the other captures: 0.75/0.75/0.54 (run1/run3/run0)
+  against centre + post-filter 0.38/0.20/0.02 and the shipped echo-null beam
+  0.34/0.50/0.21; 32/32 quiet wakes kept, weakest peak 0.77 (centre 0.67),
+  where every one of 188 single beams has a quiet wake under 0.5. The beams
+  are what does it: a union of 3 plain cancelled mics scores 0.57/0.27/0.29.
+  The union's barge bar stays 0.25 (at 0.15-0.20 it fired on the reply 1-2
+  times in 7 min). One talker, one room, one Echo, 6-8 barges per capture,
+  talker position unlabelled; live A/B on 15LE not yet run. Cost: ~23% of a
+  core per scorer with the streaming embedding.
 
 ### The speaker's voicing (stock sound, #229, 2026-10)
 
@@ -301,6 +343,36 @@ Python (`em_eq`, `em_mbc`, `em_volume`) is the reference, with biscuit's
 numbers, and Go is held bit-exact to it by `outchain/testdata` vectors; regenerate with
 `gen_vectors.py` after any change to either. The model, captures and stock's
 own files that informed it stay off the repo (Amazon's).
+
+- **2026-11-17, the echo canceller is near its linear ceiling; the rest is
+  non-linear** (Fable, offline, 15LE's 11-06 captures;
+  `/root/em-diag/fable-2026-11-16-aec/REPORT.md`, local only). Speex settles
+  at 15.5dB against 17.5dB for the best per-bin least-squares filter; it
+  neither diverges nor freezes under real double talk; 98.6% of the echo's
+  energy arrives within 16ms, so tails of 32-256ms all give 15.4-15.9dB; a
+  saved path from another room still starts 4dB above cold. The residual is
+  12-33dB above the noise floor at 300Hz-2kHz and scales 1:1 with level:
+  non-linear (speaker or chassis), at a talker's level at 1-3m. Not measured:
+  the donut (the only loopback capture predates #1139 and is zeros), level
+  dependence (every capture is at volume 89), A53 timings.
+  - **Frame 1280 / tail 80 adopted.** The firmware's own `aec_replay`, same
+    captures: steady +1.3 to +2.3dB on replies, music unchanged; cold start
+    slower through second 4 (once per Echo, the v2 path does not carry over);
+    warm about even in the first second, ahead after (mix1 trails at second 4,
+    11.9 vs 14.0, level by 6).
+  - **Choosing the turn's microphone on cancelled energy is NOT a win**
+    (local branch `wip/lock-after-cancelling`, `tools/lock_replay` there). At
+    each real barge: talker at 1m, the best microphone 6/6 (+2 to +7dB
+    talker-to-residual); at 3m, worse 4/9, better 2/9, because the bursty
+    residual on ch3/ch4 wins the onset ratio after cancelling too. The premise
+    (raw onset favours the echo-hot microphones) skipped the per-microphone
+    baseline in the ratio. The beam bank is where this is decided.
+  - The bench post-filter moved real-barge recall +0.05/+0.08/-0.21 (n=17):
+    keep it off the single-microphone wake path. AEC3 and speex's preprocess
+    suppressor stay dropped: no new evidence.
+  - Lock()'s baseline smoother (`baselineAlpha` 0.995) advances once per
+    Process call, a 160ms batch, so its time constant is ~32s, not the ~10s
+    its comment says.
 
 ## Key Go packages
 
@@ -511,6 +583,77 @@ above the rest). Its TDM is 4ch S32_LE at 16kHz on two tlv320aic3101, and:
   has to run from the capture loop. `tools/echoref_replay` caught every jump
   the offline analysis found on four raw captures.
 
+- **2026-11-19, barge-in over a reply almost never fired on 41C8 (C95
+  fine): the reference, not the acoustics.** Three faults, all in how the
+  loopback reaches the canceller. (1) A locked `Take` that came back nil
+  (late) dropped the canceller to the software tap and back, rebuilding it
+  from the saved path each time: 86-380 flaps an hour at idle, so every reply
+  started at ~4 dB and took ~10 s to reach 25. Now silence for that batch
+  (`fillRefGap`) and a `[echoref]` line when the counters move. (2) The
+  aligner flipped ±21-25 samples between two peaks of the echo's own
+  correlation (0.85/1.00, ringing near 650 Hz); the talker's voice tipped it,
+  so it moved exactly on the wake words (cap1: 68.2, 71.5, 77.1, 79.4 s,
+  `tools/echoref_replay`) and mis-registered a converged filter. Real slips
+  are whole 16 ms periods (256 samples), so a locked move under 128 is the
+  echo, not a slip (benched separately). (3) Sub-period steps are real too
+  (−4.1 samples at 55.8 s: 1-2 kHz cancellation 15 → −4 dB); a 10 ms speex
+  frame inside the 80 ms block recovers in ~3 s against 6-12 s, at ~1.9x
+  CPU. Offline over two captures, device-like 0-1 barges, all three fixed ~5.
+  **Ruled out, measured:** voicing (residual ≈ linear in level), mic clipping
+  (0.1-0.2%), the wake scorer (offline chain = device scores on the device's
+  own scorer input), frame drops (0), the mixer (ADC_A/B PGA 40, digital 88,
+  unmuted, no AGC; the ADC_C/D write failures are the 8-mic table on a 4-mic
+  board), a delay-and-sum beam (mics within ±1 sample). The donut has less
+  margin than the biscuit to begin with: echo over a clean wake in the
+  scorer band 26-29 dB on ch1 against C95's 18-25. Data and scripts:
+  `/root/em-diag/donut-barge-2026-11-19` (local).
+
+- **2026-11-19, the rest of the donut AEC findings (41C8, offline on raw
+  captures r1/r2/cap1/cap2 plus live rounds).**
+  - **No 12 dB ceiling: converged, the donut cancels 26-29 dB** at every speex
+    frame size (fills the "not measured: the donut" gap in the 11-17 bullet
+    above). The 10-12 dB seen was cold-start convergence of the 80 ms frame
+    (6-12 s; 10 ms ~3 s). Coherence ref→mic gives a linear ceiling of ~22 dB
+    broadband over a reply (2-4 kHz weakest, 7-11 dB); a Wiener IR cut to
+    40/80/160/300 ms gives 21.8/22.6/23.8/24.2 dB, so the 80 ms tail is not
+    the limit. A standalone mdf.c harness reproduces the device's replay
+    exactly. Device CPU on 41C8 (srv, top): idle 47%, playback with the
+    canceller ~70%, +3 tap scorers ~105%, +3 taps at the 10 ms frame ~97%.
+  - **#1229: an unlocked search of ±250 ms missed a real jump.** A lost 160 ms
+    loopback batch moved the echo 151.6 → 311.4 ms and the second reply was
+    never cancelled; ±500 ms relocks in 1.1 s on replay. Extraction at +18 dB
+    clipped 1-2.5% of samples on loud replies, so the donut takes 12 dB of
+    AEC headroom (`AECHeadroomDb`), residual −7 → −12..−18 dB.
+  - **The scored mic matters.** The device scores one mic idle and in a reply
+    (ch1, the first edge mic); on cap1 it was the weakest of the four (a try
+    scored 0.01-0.61 on ch1 against 0.74-0.92 on ch0/ch2). Best-of-4 roughly
+    doubles offline barges against ch1 alone. Delay-and-sum gains nothing (mics
+    within ±1 sample). The bench taps' `SpreadChannels` began at the locked
+    mic, so tap 0 duplicated the scored one.
+  - **Sub-sample delay tracking is the next lever.** Integer moves of whole
+    samples leave real sub-period drift uncorrected; a phase-slope tracker
+    following the echo to a fraction of a sample (offline, cap1, 10 ms frame)
+    gave 4 of 5 barges on ch1, against 1 with the aligner fix alone.
+  - **Confounds to remember:** 41C8 was at volume 0.35 and C95 at 0.60 during
+    the comparison; a donut barge's STT carried story words (`On the corner
+    because`) as the gate opened on frame 2, and the real command went as
+    a continuation. Two methods for echo over voice disagreed (27-28 dB on a
+    quiet wake, ~5 dB at the loudest try frame); settle it with a mixed
+    bench (a recorded wake at a fixed level over real echo).
+
+- **2026-11-20, the aligner needs no faster follow once the reads are
+  fixed.** With this change on 41C8 the echoref made 0 moves and 0
+  re-centres across a 3 m barge session; the '200 ppm' loopback drift, the
+  16 ms slips and the stale locks were all the stale reads. A branch that
+  followed slips in one search, gated moves on a correlation margin and
+  re-centred on the arrival gap was dropped. Kept on a local branch
+  (`fix/echoref-stale-lock`): dropping a lock whose Takes come back late
+  three times running. Rig sweep (30 s of silence losing N periods, then
+  speech): same as main for N <= 8; N = 10-20 gets a good reference 1.28 s
+  into speech against 3.52 s; N = 26 (past the ±500 ms wide search) recovers
+  in neither. Worth a PR only if `[mic] loopback stall` lines show periods
+  lost in the field.
+
 - **`MicMutes`** are the board's ADC mutes; the donut has only ADC_A and ADC_B
   fitted.
 
@@ -628,9 +771,35 @@ push and every connect.
   Dropping the ALSA ring on the cut is the untried next step; it needs a
   GoTinyAlsa change and would click ducked music.
 
+- **The beam lock ends with the listen session** (2026-11-06). Since private
+  listening (09-21) the controller locked the beam at `listen_ack` and
+  unlocked after the whole turn, reply included, so barge-ins were heard
+  through whichever edge mic the turn had picked; streaming had released it
+  at the reply's mic restart. On 15LE the same 2 m spot barged 4/4 with a
+  near-side lock (ch0/ch5) and 0/4 with a far-side one (ch3/ch4), which is
+  "works during thinking, not during the reply" (no echo while thinking).
+  The device now unlocks when the session closes and ignores a lock with no
+  session open (`beamStep`); the controller sends `beam_unlock` after its
+  turn closes for older firmware. This restores the old behaviour (the
+  centre mic through the reply); it is not shown to be the best mic. On a
+  bench of 32 labelled wake words mixed into a recorded reply, every mic
+  scored 9-38% barge recall at 1-2m, and +12dB of voice only reached 70%:
+  the residual echo after the ~11dB canceller is what loses the wake word.
+
 - **Older controllers keep the old behaviour.** Without `listen_session` the
   state is `stream` in every mode, because an old controller only acts on a
   device wake when stream frames are arriving.
+
+- **2026-11-18, barge at 3m on C95: one frame at the wake bar now barges.**
+  Four 2-minute rounds over long replies (~37 attempts). The device's own
+  score trace showed 9 misses that held the 0.25 barge bar for ONE frame
+  only, four of them at 0.53-0.73, and the two-frame rule cut none. A
+  20-minute soak of 21 stories with nobody talking: 15,156 frames scored,
+  one frame at 0.302, every other reply peak <= 0.006. So a single frame at
+  `owwThreshold` crosses during playback as well (not with minFrames > 1).
+  Ruled out the same night: cutting the reply's 175Hz voicing peak by 6dB
+  (same story text, no gain), and the centre mic is the wrong one to score:
+  offline the edge mic facing the talker scored about twice its recall.
 
 ## On-device wake word (shadow mode)
 
@@ -1070,6 +1239,144 @@ enabled it and nothing happened" this removes.
   open. Every device carries the full asset set whatever its wake word mode
   (controller `reconcile_action`), so this reaches controller-scoring devices
   too, on their next connect.
+- 2026-11-20, 41C8 (donut) on the stale-read-fixed bench build (server_x),
+  3 m barge round, 120 s, 86 s of full-volume reply: offline replay of the raw
+  capture found 9 wake attempts over playback; the device's
+  own stream passed the two-frame barge rule on 6, 8 of 9 peaked >= 0.5, and
+  the controller logged on-device wakes at 0.55-0.89 throughout. Offline
+  variants against the same capture, mean over 4 mics: speex echo 23.5 dB
+  removed; + preprocess residual-echo suppression 25.8 dB but barge-rule
+  catches 4.8/9 vs 5.3 (helps one quiet try, costs two loud ones); x^2 far-end
+  channel (#1219) +0.0-0.3 dB, 5.6/9: the donut's speaker has no even-order
+  distortion worth cancelling, unlike the Dot 2's. Neither is worth shipping
+  for the donut. Replay traps: the loopback-to-mic lag is 1469 samples
+  (constant, sync clean) and the reference needs ~32 samples of lead or the
+  echo onset falls before tap 0 (8.5 dB -> 19.8 dB); speex preprocess skips
+  residual suppression entirely while denoise is off.
+- 2026-11-20, 15LE (Dot 2, emOS 32) on the stale-read fix (chunked mic reads,
+  AvailMin): capture clock went from 176 ppm "fast" (EA ea.1, 19 h) to flat
+  (-150 ms first-batch offset, 0 ppm), so the Dot 2's "fast clock" was the
+  same stale whole-ring reads as the donut's. Idle mics carry a 45 Hz tone at
+  ~950 rms (Wil's server fans, acoustic; also on plain main). 3 m barge round,
+  11 tries over full-volume announcements: the wake scorer's mic (ch6) caught
+  4; offline, the best other mic passed the two-frame barge rule on 10 of 11
+  (ch0-ch2, the side facing the talker, 0.71-0.93 where ch6 scored 0.01-0.23).
+  The misses are the scoring mic facing away, not sync or cancelling (11-14 dB
+  on device and offline alike). All four catches were then closed by the
+  controller: the wake-over-announcement bug fixed the same day.
+- 2026-11-20, same 15LE round replayed through the 11-11 bench beam union
+  (sd0.1_30, rtf-en0.01_45, rtf-sd1.0_45 on the per-mic canceller output, no
+  post-filter): two-frame barge catches of 11, mean over 4
+  frame phases: ch6 alone 4.25, three beams 10.5 (ch6 adds nothing), three
+  plain mics (ch0/2/4) 8.25, all seven mics 9.5. No false fire in 20 s of
+  reply with nobody talking (max 0.04): too short to bound the false rate, which
+  11-11 put at 1-2/h only at bars of 0.15-0.20. The beams were learnt on 15LE
+  itself on 11-06, so this is the same unit, room and talker: not yet shown on
+  another Dot 2 or on the radar.
+- 2026-11-20, donut beams offline on the 41C8 3 m round (per-mic speex
+  outputs): plane-wave superdirective MVDR (diffuse,
+  loading 0.1) for the four button mics, 12 azimuths. Two-frame barge catches
+  of 10 tries, mean of 4 phases: the four plain mics 6.75; three evenly spaced
+  beams 5.25-6.50 depending on rotation; four beams 5.75; all twelve 7.25. No
+  false fire in 49 s of reply-only audio for any set. Geometry-steered beams do
+  not beat plain mics on the donut (4 mics, 3 degrees of freedom); talker-learnt
+  steering was not tried (no calibration capture on 41C8).
+- 2026-11-21, donut 41C8 moved to the lounge (no other Echo listening), volume
+  21%, Wil at 6, 4 and 8 o'clock, 3 m at 6 and nearer 4 m at 4 and 8. Quiet
+  wake 10/10 first try (crossings 0.51-0.87, peaks 0.79-0.92). Barge over a
+  28 s announcement, one try each, on the 11-20 bench build (taps + stale
+  reads, speex frame 1280): 4 of 8; every miss peaked 0.03 or lower against
+  the 0.25 bar, i.e. nothing heard, and 6 o'clock went 0 of 3. Replaying the
+  captures through speex at 10 ms frames removed 19.4-21 dB of the reply
+  against 14-15 dB at 80 ms (the device's own 14.5-19 dB, which was the
+  "gap at source" of 11-20), and the misses scored 0.57, 0.90 and 0.85 on a
+  tap at 160 against 0.00 at 1280; one miss (the first announcement of a
+  window) scored nothing at any frame. 20 ms frames removed 18.6 dB, 40 ms
+  17.2 dB, and recovered fewer. Bench build at 160: 11 of 12 live (5/6 then
+  6/6, 6 o'clock 4 of 4), +6% of one core during a reply (112% vs 106%),
+  idle unchanged, reply self-score peak 0.09. The one miss (8 o'clock, ~4 m)
+  showed no voice burst in the cancelled audio and scored at most 0.35 with
+  residual suppression: level or model, not residue. The same replay on
+  15LE's 11-20 Dot 2 round gave +0.1-0.4 dB at 160 (9.9-13.9 vs 10.2-14.0),
+  so #1211's one-block filter costs the Dot 2 nothing and donut 6 dB. Not
+  established why: a longer or more diffuse echo path on the donut needing
+  the finer partition is the guess. Captures in
+  em-diag/donut-lounge-2026-11-21 (local).
+- 2026-11-22, reply taps vs ONE locked mic, offline, Hey_Verona, rule = two
+  frames >= 0.25 or one >= 0.5, mean of the capture's frame phases. C95 11-18
+  (4 rounds, 37 attempts over replies, talker still): ch6 alone 6.75, the
+  single mic SRP-PHAT picked at the preceding wake 7.0, energy-burst pick
+  5.5, best-scoring mic at the wake 4.6; ch6 + 3 taps 16.0, all seven 18.9.
+  41C8 11-20 (8 tries): fixed mics 4.25-6.0, locked from the previous try
+  3.5-4.25, all four 6.25. So the taps win by scoring several looks at a
+  near-threshold score, not by finding the talker's side: the best-scoring
+  mic moved between opposite mics from try to try with the talker standing
+  still, on both boards. SRP-PHAT (300-4000 Hz, 7 mics, 5 degree grid) was
+  the only stable direction: 20-30 degrees on all 15 quiet wakes across the
+  4 C95 rounds, where the energy-burst pick landed on 5 different mics.
+  During playback both estimators failed on 15LE (0/7 agreement with the
+  best mic; residual echo dominates), so direction must be taken before the
+  reply. Scripts: scratchpad lockreplay.py, c95lock.py (not kept).
+- 2026-11-22, AEC3 rematch on the donut after the capture fixes (#975 does
+  not apply: the donut's loopback is clean), offline on 41C8 11-21 round 4
+  and 11-20 round 4, same mics, aligned reference and scorer. Removed during
+  reply, mean of 4 mics: speex (frame 160) 19.9 / 23.5 dB, AEC3 linear 10.0 /
+  16.9, AEC3 full 13.4 / 28.4. Barge catches by any mic over audio-found
+  tries: speex 2.25/7 and 5.75/14, AEC3 linear 0 and 1.75, AEC3 full 0 and 0
+  (its suppressor removes the talker with the echo). Speex stays. Same
+  rounds: missed and caught tries sit at the same ~10 dB over the residue
+  (e.g. 9.6 dB caught at 0.88, 9.7 and 10.5 dB missed at 0.07), so the misses
+  are the model's all-or-nothing response at that SNR; residue-trained v3
+  (11-20) did not move it.
+- 2026-11-22, model-agnostic front-end sweep on the same two donut rounds,
+  shipped Hey_Verona, barge catches by any mic (11-20 of 14 / 11-21 of 7):
+  make-up gain +6/+12/+18/+24 dB 5.75 / 1.75-2.25 (flat: the log-mel front
+  end does not care about level in this range); high-pass 200 Hz 5.75 / 1.75,
+  400 Hz 5.50 / 1.75 (no help); scoring at a 40 ms hop instead of 80 ms
+  6.00 / 3.00, +0.25 and +0.75 tries for double the scorer CPU across four
+  streams. Same audio through livekit-wakeword's conv-attention heads (#838,
+  same features, static [1,16,96] export): small 9.0 / 4.0, medium 7.5 / 4.0;
+  highest score over 31 s of reply with nobody talking (11-20): forge 0.05,
+  small 0.15, medium 0.59 (medium would false-barge). Needs an hour-long
+  reply soak before any of it goes on an Echo.
+- 2026-11-22, false-barge soak on 41C8 (office, normal volume 71/127, 30
+  stories, 38.5 min of reply scored on the device's own scorer inputs, people
+  talking in another room): fires per model and rule, via
+  controller/tools/barge_replay.py. forge Hey_Verona 0.25/0.5: 1 (a tap at
+  0.49). livekit small 0.15/0.3: 20; 0.20/0.40: 1; 0.25/0.50: 0. livekit
+  medium 0.45/0.7: 2; 0.55/0.8: 1. Barge catches on the 11-20 / 11-21 rounds
+  for small: 9.0 / 4.0 at 0.15/0.3, 8.5 / 4.0 at 0.20/0.40, 7.5 / 4.0 at
+  0.25/0.50 (forge 5.75 / 2.25). So small at the shipped barge rule is the
+  candidate; medium false-barges. Open: its idle wake threshold. On
+  synthetic positives small at 0.50 recalled 10% vs forge 26% (#838 results),
+  and the wake threshold is also the barge rule's one-frame bar, so quiet
+  wakes at 0.5 vs 0.3 need a real-voice round before it ships. Wil listened
+  to all four fires at realistic bars: reply residue in every one, none the
+  people talking elsewhere, so they are true false barges (forge ~1.6/h).
+- 2026-11-22, late-reverb suppression and a coherence gain on the donut
+  barge rounds, offline, after the device's speex AEC, shipped Hey_Verona at
+  +12 dB, 4 mics, rule two frames >= 0.25 or one >= 0.5, 4 phases. Lebart
+  2001 (exponential decay, Td 50 ms) per mic: T60 0.3 s 5.50/14 and 1.25/7,
+  T60 0.5 s 2.50/14 and 1.50/7, against 5.75/14 and 2.25/7. Allen 1977 /
+  Zelinski 1988 coherence gain (mean pairwise |cross-PSD| over mean
+  auto-PSD, squared, floor 0.15) applied to each mic's own STFT: 7.00/14 and
+  2.00/7, and the reply-only peak rose 0.05 -> 0.29 on 11-20, over the 0.25
+  bar. Both together 6.00/14 and 2.00/7. So enhancement after the AEC loses
+  catches or buys them with residue; with the gain/high-pass/hop sweep and
+  the AEC3 rematch, that is three front-end families with no clean gain on
+  the shipped model. Not run on C95 or the soak for that reason.
+- 2026-11-22, a residue floor as a barge gate, offline (minimum statistics,
+  Martin 2001, simplified): fire only when the score rule holds AND the
+  scorer's own post-AEC audio is G dB over the minimum of its smoothed
+  300-3400 Hz frame power over the last 1.6 s of reply. Same 11-20 / 11-21
+  donut rounds and the 41C8 38.5 min soak, via barge_replay.py. livekit
+  small 0.15/0.3: false barges 21 -> 13 / 12 / 10 at G = 3 / 6 / 9 dB,
+  catches 9.00/14 and 4.00/7 at 3 and 6 dB, 8.00/14 at 9 dB. At 0.20/0.40
+  and 0.25/0.50 the soak already had 1 and 0 fires, so the gate only costs
+  catches there. forge's one fire (a tap at 0.49) survives every gate. So
+  the floor halves small's fires at the low bar but leaves 16-20/h, nowhere
+  near forge's ~1.6/h: it does not unlock 0.15/0.3. Tracker item 3 closed,
+  no.
 
 ## The external audio jack
 
@@ -1154,6 +1461,17 @@ Measured 2026-09-03 by diffing all 239 mixer controls across an insert on both
 a stock FireOS 5.5.5.4 Dot and ours: writing ctl 62 with music playing took the
 jack from inaudible to audible, while the `ref` loopback tap stayed flat —
 confirming it is a post-DAC analog stage and not something upstream.
+
+**2026-11-19, correction: the jack does NOT physically cut the speaker.**
+The 2026-09-03 boot measurement below (`h2w=1`, `Ext_Speaker_Amp_Switch=On`)
+had the Dot playing to the room with a cable in, so `Ext_Speaker_Amp_Switch`
+decides whether the speaker plays and accdet turns it off on insert; the
+observation above is accdet and Android's `AudioOut_2` acting under the mixer
+readings. What is shared is the DAC: speaker and jack carry the same signal,
+the speaker the right channel only. So voice on the speaker with music on the
+jack is possible only as voice on R and music on L, which puts voice on the
+jack too; Wil judged that a workaround, and #409 and #1222 were closed as not
+planned. Not measured as a split; radar and donut jacks unchecked.
 
 **`Audio_DacMux_Setting` is the jack's second missing piece (#700, found by
 @Kozikodi).** emOS left it Off and stock runs it On; with it Off the jack sat

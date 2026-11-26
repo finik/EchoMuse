@@ -18,7 +18,7 @@ import _oww_stub
 
 _oww_stub.install()
 try:
-    import em_controller
+    import em_alarm
 finally:
     _oww_stub.uninstall()
 
@@ -61,7 +61,7 @@ class FakeDevice:
 
 
 def arm(monkeypatched_server: FakeServer) -> None:
-    em_controller.esphome.get_server = lambda _id: monkeypatched_server
+    em_alarm.esphome.get_server = lambda _id: monkeypatched_server
 
 
 async def quiesce() -> None:
@@ -77,7 +77,7 @@ def test_a_started_timer_paints_the_arc():
         server.registry.apply(em_timers.TIMER_STARTED, "t1",
                               seconds_left=900, total_seconds=900)
         device = FakeDevice()
-        await em_controller.sync_timer_countdown(device)
+        await em_alarm.sync_timer_countdown(device)
         await quiesce()
         assert device.frames, "a running timer painted nothing"
         lit = [p for p in device.frames[0] if p["r"] or p["g"] or p["b"]]
@@ -94,7 +94,7 @@ def test_a_frame_that_cannot_be_sent_does_not_end_the_arc():
         server.registry.apply(em_timers.TIMER_STARTED, "t1",
                               seconds_left=60, total_seconds=60)
         device = FakeDevice(fail_frames=1)
-        await em_controller.sync_timer_countdown(device)
+        await em_alarm.sync_timer_countdown(device)
         await quiesce()
         task = device.timer_countdown_task
         assert task is not None and not task.done(), (
@@ -112,10 +112,10 @@ def test_the_arc_stops_when_the_timer_finishes():
         server.registry.apply(em_timers.TIMER_STARTED, "t1",
                               seconds_left=60, total_seconds=60)
         device = FakeDevice()
-        await em_controller.sync_timer_countdown(device)
+        await em_alarm.sync_timer_countdown(device)
         await quiesce()
         server.registry.apply(em_timers.TIMER_FINISHED, "t1")
-        await em_controller.sync_timer_countdown(device)
+        await em_alarm.sync_timer_countdown(device)
         assert device.timer_countdown_task is None
 
     asyncio.run(scenario())

@@ -3,6 +3,7 @@ package board
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 )
 
@@ -259,14 +260,25 @@ type MicArray struct {
 	// EchoRef is a channel carrying the device's own playback in the same
 	// frame as the microphones, -1 when there is none.
 	EchoRef int
-	// ADCs names the codec's own analogue-to-digital converters, as the
-	// mixer spells them in "ADC_<name> ...". The gain controls are written
-	// over THESE, never a fixed A..D: the AIC3101 on a Spot has two where
-	// the AIC32x4 has four, so half of a fixed set's writes fail — and the
-	// gain path reports that only to the log, leaving a mic gain that looks
-	// applied and is not. Empty means A..D, which is every board that had
-	// one before this field existed.
-	ADCs []string
+	// AECHeadroomDb is how far under micGainDb the microphones are extracted
+	// while the canceller is armed, given back after it, so the echo of loud
+	// playback does not clip the S16 extraction (clipping is distortion no
+	// canceller removes). 0 is the default 6dB.
+	AECHeadroomDb float64
+	// AECFrame is the echo canceller's frame in samples at 16kHz; it must
+	// divide the 1280-sample wake chunk (160, 320, 640 or 1280). 0 is the
+	// default 1280: with the 80ms hardware tail the filter is then one block,
+	// speex's cheapest shape, which loses nothing on a Dot 2 (98.6% of its
+	// echo arrives within 16ms). A board whose echo needs a finer split sets
+	// a smaller one, measured on that board.
+	AECFrame int
+	// ReplyTaps is how many other microphones are scored for the wake word
+	// while a reply plays, beside the one the wake stream scores. The talker
+	// may be on any side, and one microphone facing away caught 4-6 of 9-11
+	// barge-ins at 3 m where the best of the rest caught nearly all (41C8 and
+	// 15LE, 2026-11-20). Each costs a wake scorer (~20% of a core) during
+	// replies only. 0: the wake stream alone.
+	ReplyTaps int
 }
 
 // Mic is a microphone's channel and its angle.
@@ -323,6 +335,21 @@ var donutMics = MicArray{
 	},
 	Centre:  -1,
 	EchoRef: -1,
+	// The speaker sits under these mics: during a reply 41C8's raw capture
+	// peaked at -10dBFS, so at the default 6dB of headroom 1-2.5% of samples
+	// clipped and the canceller left the echo only 7.5dB down; at 12dB none
+	// clipped, it reached 14.5-19dB, and replayed barge-ins went from 1 to 8
+	// over the same two replies (2026-11-19).
+	AECHeadroomDb: 12,
+	// Speex at one 80ms block left 41C8's echo 14-15dB down; at 10ms frames
+	// (eight blocks) 19.4-21dB, and replayed live barge misses at 3 m went
+	// from 0 of 4 to 3 of 4 with every hit kept (20ms 18.6dB, 40ms 17.2dB).
+	// Live in the lounge: 11 of 12 barge-ins against 4 of 8 at 1280, for
+	// +6% of one core during a reply (2026-11-21).
+	AECFrame: 160,
+	// Every other microphone: with four, plain mics caught as many
+	// barge-ins as fixed beams (6.75 of 10 against 5.25-7.25, 2026-11-20).
+	ReplyTaps: 3,
 }
 
 // biscuitHardware: names read off VVV (FireOS 5.5.5.4) on 2026-10-04, numbers
@@ -445,8 +472,11 @@ var donutHardware = &Hardware{
 			{"LINEOUT Mux", []string{"VOICE_AMP"}},
 			{"HPOUT Mux", []string{"OPEN"}},
 		},
-		// Biscuit's band until the Dot 3's driver is measured.
-		BassGuard: BassBand{CrossoverHz: 115, ThresholdDb: -50},
+		// A backstop under the voicing's 70Hz high-pass, from where 41C8's
+		// 3rd harmonic at 63Hz starts to climb (donutVoicing). Not stock's
+		// -50dB: always working, it pumped.
+		BassGuard: BassBand{CrossoverHz: 70, ThresholdDb: -24},
+		Voicing:   donutVoicing,
 	},
 }
 
@@ -605,6 +635,28 @@ func CurrentLayout() *Layout {
 	return currentLayout
 }
 
+// MicADCs are the codec ADCs ("A", "B", ...) behind the microphones, read
+// off the board's mutes ("ADC_A Left Mute"), so a gain is written only to
+// ADCs that are fitted: the donut's ADC_C/D refuse it, and the failures read
+// like a fault. None stated means the TLV boards' four.
+func (l *Layout) MicADCs() []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, m := range l.MicMutes {
+		if !strings.HasPrefix(m, "ADC_") || len(m) < 6 || m[5] != ' ' {
+			continue
+		}
+		if x := m[4:5]; !seen[x] {
+			seen[x] = true
+			out = append(out, x)
+		}
+	}
+	if len(out) == 0 {
+		return []string{"A", "B", "C", "D"}
+	}
+	return out
+}
+
 // rookMics is the Echo Spot's array. The capture codec is a TLV320AIC3101
 // with TWO ADCs taking four mics differentially, and the driver reports a
 // FIXED six channels (`tinypcminfo -D 0 -d 24`: channels min=max=6). Four
@@ -657,7 +709,6 @@ var rookMics = MicArray{
 	Perimeter: []Mic{
 		{Ch: 2, Angle: 180}, {Ch: 3, Angle: 270}, {Ch: 0, Angle: 0}, {Ch: 1, Angle: 90},
 	},
-	ADCs:    rookADCs,
 	Centre:  -1,
 	EchoRef: 5,
 }
@@ -670,9 +721,6 @@ var rookMicMutes = []string{
 	"ADC_A Left Mute", "ADC_A Right Mute",
 	"ADC_B Left Mute", "ADC_B Right Mute",
 }
-
-// rookADCs: the same two converters the mute list names, for the gain writes.
-var rookADCs = []string{"A", "B"}
 
 // rookRoutes: the AIC3101 has two ADCs, so only A and B are closed. Writing
 // C and D is harmless to the audio and makes a healthy boot log "2 of 10
