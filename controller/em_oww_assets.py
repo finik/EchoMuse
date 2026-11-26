@@ -240,8 +240,9 @@ def desired_assets(models: list[str],
     rt = runtime_source(runtime_dir)
     if rt is None:
         problems.append(
-            "ONNX Runtime is not vendored in this controller image — "
-            "rebuild it, or update to a release that bundles it"
+            f"ONNX Runtime not found at {Path(runtime_dir) / RUNTIME_NAME} — "
+            "a controller built from the Dockerfile vendors it there; one run "
+            "from source needs EM_OWW_RUNTIME_DIR pointing at a copy"
         )
     else:
         assets.append(Asset(RUNTIME_NAME, rt, md5_file(rt),
