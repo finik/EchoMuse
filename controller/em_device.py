@@ -137,6 +137,10 @@ class Device:
         # that leads nowhere (ceded, stale, a false accept on the chime) must
         # not leave an alarm silent for the rest of its ring.
         self.timer_alarm_hold_t: float = 0.0
+        # Paints the shrinking arc while a timer is counting down. None when
+        # no timer is running. Separate from the alarm task: that one owns
+        # the ring only after the timer has finished.
+        self.timer_countdown_task: "asyncio.Task | None" = None
 
         # How many playbacks are streaming-or-draining on the speaker plane.
         # NOT the same thing as `speaking`, which clears as soon as the socket
@@ -216,6 +220,12 @@ class Device:
         # em_turn_record.persist_turn (which owns the write — it has the rowid the
         # filename is keyed on) and consumed there.
         self.last_utterance_pcm: bytes | None = None
+        # Set when the utterance was the bare command "announce". The turn
+        # loop records the next thing said and plays it on every device.
+        self.house_announce: bool = False
+        # Set when the message was in the same sentence as "announce".
+        self.house_announce_clip: bool = False
+        self.turn_pcm: bytes | None = None
         self.eq_bands:      list  = [0.0] * 8
         self.eq_loudness:   bool  = False
         self.bass_guard_enabled: bool  = True

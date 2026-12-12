@@ -636,6 +636,8 @@ async def handle_control(ws: WebSocketServerProtocol, secure: bool = False):
             await em_alarm.start_timer_alarm(_d)
         async def _stop_alarm(_d=_device_ref) -> None:
             await em_alarm.stop_timer_alarm(_d)
+        async def _sync_countdown(_d=_device_ref) -> None:
+            await em_alarm.sync_timer_countdown(_d)
         async def _start_conversation(_d=_device_ref) -> None:
             # HA has finished asking; the answer is whatever is said next.
             # Same shape as the button turn — a deliberate act with no wake
@@ -735,6 +737,7 @@ async def handle_control(ws: WebSocketServerProtocol, secure: bool = False):
             stop_alarm=_stop_alarm,
             start_conversation=_start_conversation,
             set_wake_word=_set_wake_word,
+            sync_countdown=_sync_countdown,
             wake_word_enabled=device.wake_word_enabled,
         )
         # #776: firmware that can honour the stored choice again (an upgrade)
@@ -856,6 +859,9 @@ async def handle_control(ws: WebSocketServerProtocol, secure: bool = False):
             if device.timer_alarm_task is not None:
                 device.timer_alarm_task.cancel()
                 device.timer_alarm_task = None
+            if device.timer_countdown_task is not None:
+                device.timer_countdown_task.cancel()
+                device.timer_countdown_task = None
             if em_state.devices.get(device.device_id) is not device:
                 # A replacement connection has already registered for this
                 # device_id — this socket is stale. Tearing down shared

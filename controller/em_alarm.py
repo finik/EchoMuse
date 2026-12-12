@@ -65,6 +65,124 @@ async def stop_timer_alarm(device: em_device.Device) -> bool:
     return True
 
 
+def _countdown_owns_ring(device: em_device.Device) -> bool:
+    """
+    True when a countdown paint will not stamp over a ring someone else owns.
+
+    A turn (listening, thinking, the spoken reply) and a finished-timer pulse
+    both paint the same 12 segments. The countdown yields for those and
+    comes back when they release the ring.
+    """
+    if device.voice_lock.locked() or device.oww_paused.is_set():
+        return False
+    if device.speaker_busy:
+        return False
+    task = device.timer_alarm_task
+    if task is not None and not task.done():
+        return False
+    return True
+
+
+async def _paint_timer_countdown(device: em_device.Device) -> None:
+    """
+    Repaint the shrinking arc once a second until cancelled.
+
+    HA sends the remaining time once, at start and on update. The ring has
+    to move on its own after that. One second is the resolution HA gave us,
+    and a 12-segment arc does not need finer.
+    """
+    painted = False
+    try:
+        while True:
+            server = esphome.get_server(device.device_id)
+            snap = server.timer_countdown() if server is not None else None
+            if (
+                server is None
+                or server.timer_ringing
+                or snap is None
+            ):
+                return
+            if _countdown_owns_ring(device):
+                remaining, total = snap
+                try:
+                    await device.set_leds(
+                        em_timers.countdown_leds(remaining, total, em_leds.NUM_LEDS)
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    # A frame that cannot be sent (the control socket dropped
+                    # between ticks) must not end the arc: the device
+                    # reconnects and the next tick paints it again. Before
+                    # this, one failed write silently ended the countdown for
+                    # the rest of the timer, with nothing in the log to say so.
+                    log.debug(
+                        f"[{device.device_id}] Countdown frame not sent: {exc!r}"
+                    )
+                else:
+                    if not painted:
+                        painted = True
+                        log.info(
+                            f"[{device.device_id}] Timer countdown arc — "
+                            f"{remaining:.0f}s of {total:.0f}s left"
+                        )
+            await asyncio.sleep(1.0)
+    except asyncio.CancelledError:
+        raise
+    finally:
+        if painted:
+            log.info(f"[{device.device_id}] Timer countdown arc ended")
+        if device.timer_countdown_task is asyncio.current_task():
+            device.timer_countdown_task = None
+
+
+async def sync_timer_countdown(device: em_device.Device) -> None:
+    """
+    Start, keep, or stop the countdown arc to match the timer registry.
+
+    Called after every HA timer event. Does not clear the ring unless this
+    task was the one painting it — a cancel during a turn must not darken
+    the listening ring, and a finish must not darken the alarm pulse.
+    """
+    server = esphome.get_server(device.device_id)
+    show = (
+        server is not None
+        and not server.timer_ringing
+        and server.timer_countdown() is not None
+    )
+    task = device.timer_countdown_task
+    if show:
+        if task is None or task.done():
+            started = asyncio.create_task(_paint_timer_countdown(device))
+            device.timer_countdown_task = started
+
+            def _paint_done(t: asyncio.Task) -> None:
+                # Same reason as the alarm's _ring_done: an arc that dies on
+                # an exception would leave no ring and no log line, which
+                # looks exactly like HA never sending the timer event.
+                if t.cancelled():
+                    return
+                exc = t.exception()
+                if exc is not None:
+                    log.error(
+                        f"[{device.device_id}] Timer countdown arc failed: "
+                        f"{exc!r}", exc_info=exc
+                    )
+
+            started.add_done_callback(_paint_done)
+        return
+    was_painting = task is not None and not task.done()
+    device.timer_countdown_task = None
+    if was_painting:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    if was_painting and _countdown_owns_ring(device):
+        await em_leds.leds_off(device)
+
+
 def ringing_devices() -> "list[em_device.Device]":
     return [d for d in em_state.devices.values() if d.timer_alarm_ringing]
 

@@ -58,6 +58,10 @@ _OUTCOME_ANIM = {
     # HA chose to say nothing ("never mind"). Without a cue the ring went
     # from thinking to dark, which read as cut off. See em_scenes.done_anim.
     "silent_reply":  "done_anim",
+    # The agent answered with its own failure and the satellite refused to
+    # play it (em_agentfail). Nothing was heard, so the ring has to carry the
+    # whole message.
+    "agent_failed":  "error_anim",
 }
 
 
@@ -102,6 +106,48 @@ async def leds_listening(device: em_device.Device):
         await device.send_led_anim(device.led_scene["listening_anim"])
     else:
         await device.set_leds(device.led_scene["listening"], listening=True)
+
+
+async def leds_followup_countdown(device: em_device.Device, seconds: float):
+    """
+    Empty the listening ring one segment at a time while the follow-up window
+    runs out, so the ring says how long is left rather than just "listening".
+
+    Controller-rendered rather than a device-side animation pattern, and that is
+    a deliberate choice rather than the lazy one: at one frame every
+    seconds/NUM_LEDS the cadence is ~500ms, where the WiFi and event-loop jitter
+    that justifies local rendering for the 80ms spinner is invisible. It also
+    works on every firmware in the field with no device change, which a new
+    `pattern` would not.
+
+    The duration is passed in from FOLLOWUP_NO_SPEECH_TIMEOUT rather than being
+    a constant of its own: a ring that empties before the device stops listening
+    tells the user it has given up when it has not, which is worse than no
+    countdown at all.
+
+    Cancelled by on_thinking_esphome the moment speech ends — from then on the
+    spinner owns the ring.
+    """
+    scene = device.led_scene["listening"]
+    n = len(scene)
+    if n == 0 or seconds <= 0:
+        return
+    step = seconds / n
+    log.info(f"[{device.device_id}] Follow-up countdown: {n} segments over {seconds}s "
+             f"({step * 1000:.0f}ms each)")
+
+    # The scene is ALREADY in the wire format the device parses — one dict per
+    # LED, {"id","r","g","b"} (em_scenes._leds). It unmarshals into []led.Led and
+    # discards the whole frame if that fails, with no log, so a frame carrying
+    # anything else vanishes in silence while the running animation keeps
+    # painting. Dark segments must therefore be dicts too, not (0,0,0) tuples.
+    dark = [{"id": i, "r": 0, "g": 0, "b": 0} for i in range(n)]
+
+    # Extinguish from the end of the ring, so it reads as a hand sweeping round
+    # rather than a gap opening in the middle.
+    for lit in range(n - 1, -1, -1):
+        await asyncio.sleep(step)
+        await device.set_leds(list(scene[:lit]) + dark[lit:], listening=True)
 
 
 async def leds_spin_green(device: em_device.Device, stop_event: asyncio.Event):

@@ -95,6 +95,11 @@ import em_oww_metadata
 import em_player
 import em_tasks
 import em_timers
+import em_house_announce
+import em_agentfail
+import em_blankturn
+import em_musecall
+import em_muselink
 import em_tts_audio
 import em_turn_record
 import em_turnclock
@@ -413,6 +418,11 @@ class EchoMuseSatellite(SatelliteServerProtocol):
         # once per turn, since on a slow turn both routes fire.
         self._thinking_entered  = False
         self._on_stt_end        = None   # async callable(text: str)
+        self._muse_call         = False  # this turn was handed to Muse
+        self._nothing_said      = False  # transcript held no request at all
+        self._agent_failed      = ""     # HA spoke its own failure, not an answer
+        self._wake_word_phrase  = ""     # what woke it, for the blank check
+        self._muse_call_cb      = None   # async callable(device) -> str
         self._on_announce       = None   # async callable(pcm_bytes) — set only during an active voice turn (run_esphome_voice_turn); None otherwise. The standalone-announce path (setup wizard, push TTS) does NOT use this — it reads self._owning_server._standalone_play live at call time instead, since that value can legitimately change after this satellite was constructed (see _announce_play_cb).
 
     # ── Message handling ─────────────────────────────────────────────────
@@ -966,6 +976,43 @@ class EchoMuseSatellite(SatelliteServerProtocol):
             if self._trace:
                 self._trace.stt_text = text
                 self._trace.t_stt_ms = self._trace.elapsed_ms()
+            # "announce" on its own starts a house announcement. HA must
+            # not answer it, and must not be given the words that follow.
+            if em_house_announce.is_announce_command(text):
+                self._house_announce = True
+                dev = getattr(self, "_turn_device", None)
+                if dev is not None:
+                    dev.house_announce = True
+                log.info(f"[{self._log_name}] House announce requested")
+            elif em_house_announce.announcement_body(text):
+                # The message was in the same sentence. Replay that recording.
+                # Do not ask again, and do not let HA treat it as a command.
+                self._house_announce = True
+                dev = getattr(self, "_turn_device", None)
+                if dev is not None:
+                    dev.house_announce_clip = True
+                log.info(f"[{self._log_name}] House announce with message")
+            elif em_blankturn.is_blank(text, self._wake_word_phrase):
+                # Nothing was asked. The conversation agent answers a bare
+                # wake word with a spoken failure ("Unable to get response"),
+                # which the next Echo in earshot hears as its own wake word —
+                # eight turns of two Echoes answering each other, 2026-11-17.
+                # A turn that asked nothing ends quietly instead.
+                self._nothing_said = True
+                self.abort_ha_run()
+                self._tts_event.set()
+                log.info(f"[{self._log_name}] Nothing was said ({text!r}) — ending quietly")
+            elif self._muse_call_cb is not None and em_musecall.is_handover(text, self._wake_word_phrase):
+                # "call Muse". The listener asked for Muse directly, so Home
+                # Assistant's answer is not wanted and its run is stopped
+                # here rather than left to finish into a discarded reply.
+                # _tts_event is set because nothing will deliver one: the
+                # wait below would otherwise sit out its whole timeout
+                # before reaching the branch that starts the call.
+                self._muse_call = True
+                self.abort_ha_run()
+                self._tts_event.set()
+                log.info(f"[{self._log_name}] Handing this turn to Muse")
             if self._on_stt_end and not self._turn_cancelled:
                 em_tasks.spawn(self._on_stt_end(text))
 
@@ -980,8 +1027,26 @@ class EchoMuseSatellite(SatelliteServerProtocol):
                 log.debug(f"[{self._log_name}] HA requested conversation continuation")
 
         elif event_type == ET.VOICE_ASSISTANT_TTS_START:
-            log.info(f"[{self._log_name}] TTS starting")
+            # The reply's text, before a syllable of it has been synthesised.
+            # Worth logging on every turn: it is the only place the satellite
+            # ever learns WHAT was said, and a transcript beside a reply is
+            # what makes a bad turn readable afterwards.
+            reply = data.get("text", "")
+            log.info(f"[{self._log_name}] TTS starting: {reply!r}")
             self._tts_started = True
+            if em_agentfail.is_failure(reply):
+                # Home Assistant apologising, not answering (em_agentfail).
+                # The room must not hear it: the usual cause is an agent that
+                # called a tool and wrote no closing line, so the thing asked
+                # for has already happened and silence is the truthful reply.
+                # _tts_event ends the wait here, before TTS_END delivers a url
+                # there is now no reason to fetch.
+                self._agent_failed = reply
+                self._tts_event.set()
+                log.warning(
+                    f"[{self._log_name}] Home Assistant answered with its own "
+                    f"failure ({reply!r}) — not playing it"
+                )
 
         elif event_type == ET.VOICE_ASSISTANT_TTS_END:
             # TTS URL arrives here in some pipeline configurations.
@@ -1279,9 +1344,12 @@ class EchoMuseSatellite(SatelliteServerProtocol):
         device,            # em_controller.Device — avoids circular import
         on_thinking,       # async callable()
         post_turn_play,    # async callable(pcm_chunks) -> decoded byte count
+        muse_call=None,    # async callable(device) -> str, or None if unpaired
         trace: "em_turn_record.TurnTrace | None" = None,
         preroll_discard: int = VOICE_PREROLL_DISCARD,
         wake_word_phrase: str = "",
+        conversation_id: str | None = None,
+        no_speech_timeout: float | None = None,
     ) -> None:
         """
         Execute one voice turn over the live HA connection.
@@ -1303,14 +1371,32 @@ class EchoMuseSatellite(SatelliteServerProtocol):
         (see review C3). Returns nothing; the caller reads
         self._continue_conversation after this returns to decide whether to
         re-trigger — see trigger_voice_turn().
+
+        conversation_id: reuse an existing conversation rather than starting
+        one — pass the previous turn's id for a continuation/follow-up turn
+        so HA's conversation agent keeps short-term context ("turn off the
+        lights" → "make it warmer" without re-stating the room). None (the
+        wake/button/barge case) mints a fresh id, same as before this param
+        existed.
+
+        no_speech_timeout: forwarded to _stream_mic_audio's no-speech grace
+        period; None uses em_turnclock's normal default. Follow-up windows
+        pass a longer value here — see em_controller.py.
         """
         if not self._transport or self._transport.is_closing():
             log.warning(f"[{self._log_name}] No active HA connection — cannot start voice turn")
             return
 
+        self._turn_device           = device
         self._turn_active           = True
         self._turn_cancelled        = False
         self._turn_end_reason       = None
+        self._house_announce        = False
+        self._muse_call             = False
+        self._muse_call_cb          = muse_call
+        self._nothing_said          = False
+        self._agent_failed          = ""
+        self._wake_word_phrase      = wake_word_phrase
         self._tts_event.clear()
         self._tts_audio_url         = None
         self._tts_audio_data        = None
@@ -1350,7 +1436,7 @@ class EchoMuseSatellite(SatelliteServerProtocol):
         self._on_announce    = None   # set below after announcement path is confirmed
         self._trace          = trace  # may be None — all trace.x calls guard against this
 
-        self._conversation_id = str(uuid.uuid4())
+        self._conversation_id = conversation_id or str(uuid.uuid4())
 
         log.info(
             f"[{self._log_name}] Starting ESPHome voice turn "
@@ -1396,7 +1482,17 @@ class EchoMuseSatellite(SatelliteServerProtocol):
             # instead of hanging the turn (and the spinner) indefinitely.
             try:
                 await asyncio.wait_for(
-                    self._stream_mic_audio(device, preroll_discard=preroll_discard),
+                    # no_speech_timeout is the CALLER's patience (a follow-up
+                    # window asks for 9s where an ordinary turn takes 5), and
+                    # _stream_mic_audio is the only thing that reads it. It
+                    # was accepted here and never passed on, so every caller's
+                    # patience was silently discarded and every turn used the
+                    # default — including the follow-up window, whose ring was
+                    # counting down nine seconds of a five-second window.
+                    self._stream_mic_audio(
+                        device, preroll_discard=preroll_discard,
+                        no_speech_timeout=no_speech_timeout,
+                    ),
                     timeout=20.0,
                 )
             except asyncio.TimeoutError:
@@ -1465,6 +1561,34 @@ class EchoMuseSatellite(SatelliteServerProtocol):
                 why = self._turn_end_reason or "cancelled"
                 log.info(f"[{self._log_name}] Turn {why} while waiting for TTS")
                 if trace: trace.outcome = why
+                return
+
+            if self._nothing_said:
+                if trace: trace.outcome = "nothing_said"
+                return
+
+            if self._muse_call:
+                # The microphone and speaker belong to Muse until the call
+                # ends. Home Assistant has already been aborted; this turn
+                # stays open so that the device keeps its wake suppression
+                # and the speaker for the whole conversation.
+                reason = await self._muse_call_cb(self._turn_device)
+                log.info(f"[{self._log_name}] Muse call ended: {reason}")
+                if trace: trace.outcome = "muse_call"
+                return
+
+            if self._house_announce:
+                # The prompt and the recording are ours. HA's reply to the
+                # bare word "announce" would talk over the question.
+                log.info(f"[{self._log_name}] House announce — suppressing HA's reply")
+                if trace: trace.outcome = "house_announce"
+                return
+
+            if self._agent_failed:
+                # Recognised at TTS_START and never played. The turn ends on
+                # the error cue so the ring says something went wrong, which
+                # is all the room needs to know.
+                if trace: trace.outcome = "agent_failed"
                 return
 
             if self._tts_audio_url:
@@ -1658,7 +1782,12 @@ class EchoMuseSatellite(SatelliteServerProtocol):
                     pass  # dashboard notification is best-effort
             log.info(f"[{self._log_name}] ESPHome voice turn complete")
 
-    async def _stream_mic_audio(self, device, preroll_discard: int = VOICE_PREROLL_DISCARD) -> None:
+    async def _stream_mic_audio(
+        self,
+        device,
+        preroll_discard: int = VOICE_PREROLL_DISCARD,
+        no_speech_timeout: float | None = None,
+    ) -> None:
         """
         Pull PCM frames from device.voice_queue and send them to HA as
         VoiceAssistantAudio messages.
@@ -1735,6 +1864,10 @@ class EchoMuseSatellite(SatelliteServerProtocol):
         # buffer from an earlier turn must never be attributed to this one.
         capture     = bytearray() if getattr(device, "save_utterances", False) else None
         device.last_utterance_pcm = None
+        # Always kept, so "announce dinner is ready" can be replayed. Not written
+        # to disk. Capped so a long turn cannot grow without limit.
+        heard = bytearray()
+        device.turn_pcm = None
 
         # Preroll discard — drop wake-word tail from voice_queue before
         # streaming to HA. Wake turns pass VOICE_PREROLL_DISCARD; button and
@@ -1767,6 +1900,28 @@ class EchoMuseSatellite(SatelliteServerProtocol):
         speech_seen = False
         listening_since = None      # monotonic; set when the first real frame lands
         turn_start = time.monotonic()
+        # Follow-up listening windows (em_controller.py's post-answer re-open,
+        # no wake word required) pass a longer grace period here — the caller
+        # decides how patient to be; this method just applies it. None means
+        # "not a follow-up turn", so em_turnclock's own default applies.
+        effective_no_speech_timeout = (
+            no_speech_timeout if no_speech_timeout is not None
+            else em_turnclock.NO_SPEECH_TIMEOUT
+        )
+        # The same patience has to bound the OTHER branch of the verdict, or
+        # it never applies. no_speech_verdict measures from the first real
+        # frame when one has arrived and from turn start when none has — and
+        # in a silent follow-up window none ever does, because the speech gate
+        # holds audio back until Silero hears something. So the turn was being
+        # closed by first_audio_grace (5s) while the caller had asked for 9,
+        # and the ring counting that window down was paced for 9s: it reached
+        # about two thirds and the outcome cue painted over it. The countdown
+        # never closed its circle, which is the one thing its own docstring
+        # says it must do.
+        effective_first_audio_grace = (
+            no_speech_timeout if no_speech_timeout is not None
+            else em_turnclock.FIRST_AUDIO_GRACE
+        )
 
         # Controller-side endpointing, armed only when HA's VAD has been ruled
         # out — see em_turnclock.ha_vad_stalled_verdict for why the absence of
@@ -1834,6 +1989,8 @@ class EchoMuseSatellite(SatelliteServerProtocol):
                 give_up, why = em_turnclock.no_speech_verdict(
                     now=time.monotonic(), turn_start=turn_start,
                     listening_since=listening_since, speech_seen=speech_seen,
+                    no_speech_timeout=effective_no_speech_timeout,
+                    first_audio_grace=effective_first_audio_grace,
                 )
                 if give_up:
                     log.info(
@@ -2024,6 +2181,8 @@ class EchoMuseSatellite(SatelliteServerProtocol):
                     # capture follows it, which stays correct by construction.
                     if capture is not None and len(capture) < em_recordings.MAX_UTTERANCE_BYTES:
                         capture.extend(payload)
+                    if len(heard) < em_house_announce.MAX_PCM:
+                        heard.extend(payload[:em_house_announce.MAX_PCM - len(heard)])
 
                     if self._trace:
                         self._trace.audio_frames += 1
@@ -2056,6 +2215,8 @@ class EchoMuseSatellite(SatelliteServerProtocol):
             # those are exactly the turns worth listening back to.
             if capture:
                 device.last_utterance_pcm = bytes(capture)
+            if heard:
+                device.turn_pcm = bytes(heard)
 
     def disconnect(self) -> None:
         """
@@ -2233,6 +2394,10 @@ class DeviceESPhomeServer:
         # callable() each; None when no device is connected.
         self._ring_alarm = None
         self._stop_alarm = None
+        # Injected by device_connected() — async callable() that paints or
+        # clears the countdown arc. Same reason as the alarm: it drives the
+        # device ring, which this module cannot reach.
+        self._sync_countdown = None
         # Injected by device_connected() — async callable() that runs one
         # voice turn nobody spoke a wake word for, for HA's announce-then-
         # listen. In em_controller for _standalone_play's reason: it drives the
@@ -2284,7 +2449,11 @@ class DeviceESPhomeServer:
         HA discards a timer when it finishes, so stopping one by voice is
         decided on the controller (em_timers.DismissListen).
         """
-        transition = self._timers.apply(event_type, timer_id)
+        transition = self._timers.apply(
+            event_type, timer_id,
+            seconds_left=seconds_left,
+            total_seconds=total_seconds,
+        )
         ev_name = {
             em_timers.TIMER_STARTED:   "started",
             em_timers.TIMER_UPDATED:   "updated",
@@ -2300,6 +2469,14 @@ class DeviceESPhomeServer:
             await self._ring_alarm()
         elif transition == em_timers.RING_STOP and self._stop_alarm is not None:
             await self._stop_alarm()
+        # After the alarm hand-off, so a FINISHED does not paint the arc
+        # over the pulse that just started.
+        if self._sync_countdown is not None:
+            await self._sync_countdown()
+
+    def timer_countdown(self, now: float | None = None):
+        """Soonest running timer as (seconds_left, total), or None."""
+        return self._timers.soonest(now)
 
     async def dismiss_timer_alarm(self) -> bool:
         """
@@ -2310,6 +2487,8 @@ class DeviceESPhomeServer:
         was_ringing = self._timers.clear()
         if was_ringing and self._stop_alarm is not None:
             await self._stop_alarm()
+        if self._sync_countdown is not None:
+            await self._sync_countdown()
         return was_ringing
 
     @property
@@ -2644,9 +2823,12 @@ async def trigger_voice_turn(
     device,           # em_controller.Device
     on_thinking,      # async callable() — LED/state transition
     post_turn_play,   # async callable(pcm_chunks) -> decoded byte count
+    muse_call=None,   # async callable(device) -> str; None disables handover
     trigger_label: str = "unknown",  # "wakeword(0.522)" or "button" for trace
     preroll_discard: int = VOICE_PREROLL_DISCARD,
-) -> bool:
+    conversation_id: str | None = None,
+    no_speech_timeout: float | None = None,
+) -> tuple[bool, bool, str]:
     """
     Entry point for OWW/button-triggered voice turns in esphome mode.
 
@@ -2661,12 +2843,31 @@ async def trigger_voice_turn(
     doesn't specify it, but em_controller.py's call sites should always pass
     it explicitly so the choice is visible at the call site.
 
-    Returns True if HA requested conversation continuation (continue_conversation
-    flag set in INTENT_END) — the controller uses this to re-trigger immediately
-    rather than returning to OWW idle. Returns False in all other cases including
-    no active HA connection.
+    conversation_id, no_speech_timeout: forwarded to
+    run_esphome_voice_turn() — see there. Both None for a fresh wake/button/
+    barge turn.
 
-    If no active HA connection exists, logs and returns False.
+    Returns (should_continue, turn_ok, conversation_id):
+      - should_continue: True if HA requested conversation continuation
+        (continue_conversation flag set in INTENT_END) — the controller
+        re-triggers immediately with the SAME conversation_id rather than
+        returning to OWW idle.
+      - turn_ok: True only if this turn produced a genuine spoken answer
+        (trace.outcome == "ok" — STT got text, a pipeline ran, TTS played).
+        False covers no_speech AND every failure outcome (stream_timeout,
+        pipeline_refused, timeout, tts_error, no_tts) alike — deliberately:
+        the controller uses this to decide whether to open a follow-up
+        window, and a turn that merely picked up noise or errored out must
+        not open one just because it wasn't a clean no-speech timeout (see
+        PR #208 review — the earlier `no_speech_timeout_hit` check let
+        exactly those failure outcomes through).
+      - conversation_id: the id actually used for this turn (freshly minted
+        if the caller passed None) — pass it back in on the next call to
+        keep HA's short-term context across a continuation/follow-up chain.
+
+    All three are (False, False, conversation_id or "") if no active HA
+    connection exists — treated the same as "no real answer" so the caller
+    doesn't try to open a follow-up window against a dead connection.
     """
     # Pop the wake detection detail set by wake_word_listener/_barge_watcher
     # — pop, not read, so continuation turns (which loop back here with no
@@ -2681,7 +2882,7 @@ async def trigger_voice_turn(
             f"— was start_esphome_servers() called?"
         )
         await em_turn_record.record_dropped_turn(device, trigger_label, wake_info)
-        return False
+        return False, False, conversation_id or ""
 
     satellite = server.get_satellite()
     if satellite is None:
@@ -2690,7 +2891,7 @@ async def trigger_voice_turn(
             f"cannot start voice turn (HA not connected to this device's port)"
         )
         await em_turn_record.record_dropped_turn(device, trigger_label, wake_info)
-        return False
+        return False, False, conversation_id or ""
 
     trace = em_turn_record.TurnTrace(
         trigger=trigger_label, t0=time.monotonic(), wake_info=wake_info
@@ -2706,16 +2907,29 @@ async def trigger_voice_turn(
         if trigger_label.startswith("wakeword") else ""
     )
 
+    # Offered only when the SDK and a pairing are both present; otherwise
+    # "call Muse" stays an ordinary Home Assistant turn (em_muselink.available).
+    unavailable = em_muselink.available()
+    if unavailable:
+        log.debug(f"[{device.device_id}] Muse calls unavailable: {unavailable}")
+
     await satellite.run_esphome_voice_turn(
         device=device,
         preroll_discard=preroll_discard,
         on_thinking=on_thinking,
         post_turn_play=post_turn_play,
+        muse_call=None if unavailable else muse_call,
         trace=trace,
         wake_word_phrase=wake_word_phrase,
+        conversation_id=conversation_id,
+        no_speech_timeout=no_speech_timeout,
     )
 
-    return satellite._continue_conversation
+    return (
+        satellite._continue_conversation,
+        trace.outcome == "ok",
+        satellite._conversation_id,
+    )
 
 
 def cancel_voice_turn(device_id: str, abort_ha: bool = False,
@@ -2831,6 +3045,7 @@ async def device_connected(
     start_conversation=None,
     set_wake_word=None,
     wake_word_enabled: bool = True,
+    sync_countdown=None,
 ) -> None:
     """
     Called by em_controller.handle_control() when an Echo Dot connects.
@@ -2884,6 +3099,7 @@ async def device_connected(
     server._start_conversation = start_conversation
     server._set_wake_word = set_wake_word
     server.wake_word_enabled = bool(wake_word_enabled)
+    server._sync_countdown = sync_countdown
     if server._server is not None:
         log.debug(f"[esphome.{device_id[-8:]}] device_connected: port {server.port} already listening")
         return
@@ -2914,6 +3130,7 @@ async def device_disconnected(device_id: str) -> None:
     server._stop_alarm = None
     server._start_conversation = None
     server._set_wake_word = None
+    server._sync_countdown = None
     await server.stop()
     log.info(f"[esphome.{device_id[-8:]}] ESPHome port {server.port} down (device disconnected)")
 

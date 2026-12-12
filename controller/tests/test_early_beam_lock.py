@@ -119,7 +119,7 @@ def test_the_early_lock_does_not_disarm_the_no_speech_timeout(monkeypatch):
     # opens would sit open until HA's own cap instead of ending no_speech.
     verdict = em_turnclock.no_speech_verdict
     monkeypatch.setattr(em_turnclock, "no_speech_verdict",
-                        lambda **kw: verdict(no_speech_timeout=0.3, **kw))
+                        lambda **kw: verdict(**{**kw, "no_speech_timeout": 0.3}))
 
     async def main():
         s = satellite()

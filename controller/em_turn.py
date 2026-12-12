@@ -9,9 +9,12 @@ Moved out of em_controller (2026-11) with no change to the bodies.
 import asyncio
 import contextlib
 import logging
+import time
 
 import em_alarm
 import em_barge_watcher
+import em_house_announce
+import em_muselink
 import em_device
 import em_esphome as esphome
 import em_leds
@@ -20,10 +23,29 @@ import em_playback
 import em_player
 import em_scenes
 import em_state
+import em_wire
 import em_wakeword
 
 log = logging.getLogger("echomuse")
 
+
+# How long a follow-up listening window (opened after every answer that
+# actually said something — see the turn loop in _run_voice_locked) waits
+# for the user to start a next sentence before giving up quietly and
+# returning to wake-word idle. User-tuned: long enough for a real
+# back-and-forth reply, short enough that the mic doesn't sit hot picking up
+# unrelated room chatter for too long.
+# The follow-up window, and the ring that counts it down, are the same number
+# on purpose: a ring describing a window longer than the one that exists stops
+# part-way round and reads as the Echo giving up early.
+#
+# 5.0 rather than 9.0 because 5 is what the turn actually gets. A silent
+# follow-up never reaches the branch this value bounds — the speech gate holds
+# audio back until Silero hears something, so `listening_since` stays None and
+# em_turnclock closes the turn on FIRST_AUDIO_GRACE instead. Asking for 9 made
+# the ring 12 segments over 9s while the window was 5, so it reached segment 6
+# and the outcome cue painted over it, every time, since 2026-08-17.
+FOLLOWUP_NO_SPEECH_TIMEOUT = 5.0
 
 # Bound on waiting for a barge's claim (hold 250ms, wakeArbitrationMs up to
 # a few hundred); past it the turn loop acts on the barge as it stands.
@@ -44,6 +66,198 @@ def put_voice_frame(device: em_device.Device, chunk: bytes) -> None:
         except (asyncio.QueueEmpty, asyncio.QueueFull):
             pass
 
+
+async def _run_muse_call(device: em_device.Device) -> str:
+    """Hold a speech-to-speech call with Muse on this device, and say why it ended.
+
+    Entered from the voice turn, once the transcript asked for Muse and Home
+    Assistant's run has been aborted. The turn still holds `voice_lock` and
+    `oww_paused`, so the wake word stays suppressed and nothing else can take
+    the speaker for the length of the call.
+
+    The device ends its microphone stream at every end of speech; `rearm_microphone`
+    opens the next one, so the conversation outlives any single stream.
+    """
+    audio = em_muselink.EchoCallAudio(device.voice_queue)
+
+    # The ring says the call is on, for as long as it is on. A voice turn's
+    # ring is armed by the caller wrapping its PCM source; this path streams
+    # straight to the speaker, so without this the thinking spinner from the
+    # handover just sits there until its own 135s dead-man clears it, and
+    # there is no way to tell a live call from a finished one.
+    #
+    # The meter throbs with Muse's voice, so it reads as "Muse is talking";
+    # between answers it rests at the listening colour, which reads as "your
+    # turn". Both carry a dead-man TTL refreshed from here, because a call
+    # outlives any fixed one and a controller that dies mid-call must still
+    # let the device clear its own ring.
+    # Purple, and only ever purple, so a call is unmistakable: no other ring
+    # in the system uses it, and "is Muse still on?" should not need working
+    # out from a colour that also means listening to Home Assistant.
+    purple = [160, 0, 255]
+    speaking = dict(device.led_scene["meter_anim"])
+    speaking["colors"] = [purple]
+    speaking["ttlSec"] = em_scenes.meter_ttl(0.0)
+    waiting = dict(device.led_scene["listening_anim"])
+    waiting["colors"] = [purple] * em_scenes.NUM_LEDS
+    waiting["ttlSec"] = speaking["ttlSec"]
+
+    async def _ring() -> None:
+        # Starts at 0, not -1. At -1 the first pass read "Muse is talking"
+        # and sent the meter, which renders nothing while nothing is playing:
+        # the ring stayed dark until Muse's first word, so there was no sign
+        # the call was live and nothing told the listener to start talking.
+        # They waited for the light; the light waited for them (2026-11-17).
+        seen = 0
+        # Solid purple immediately, before anything else can take a turn.
+        await device.send_led_anim(waiting)
+        while True:
+            # More audio queued since the last look means Muse is talking.
+            talking = audio.played_frames != seen
+            seen = audio.played_frames
+            # Sent every pass, not only on a change: the same message is both
+            # the state and the dead-man refresh.
+            await device.send_led_anim(speaking if talking else waiting)
+            await asyncio.sleep(max(1.0, speaking["ttlSec"] / 3))
+
+    async def _watch() -> None:
+        """Where the microphone audio is going, while a call says it gets none."""
+        while True:
+            log.info(
+                "[%s] call state: oww_paused=%s voice_q=%d mic_q=%d "
+                "mic_gated=%s speaking=%s mic_frames=%d",
+                device.device_id, device.oww_paused.is_set(),
+                device.voice_queue.qsize(), device.mic_queue.qsize(),
+                getattr(device, "mic_gated", "?"),
+                getattr(device, "speaking", "?"), audio.mic_frames)
+            await asyncio.sleep(3)
+
+    playback = asyncio.create_task(
+        em_playback.run_streaming_post_turn_playback(device, audio.playback()))
+    rearm = asyncio.create_task(
+        em_muselink.rearm_microphone(audio, device.mic_start_turn))
+    ring = asyncio.create_task(_ring())
+    watch = asyncio.create_task(_watch())
+    try:
+        return await em_muselink.place_call(audio)
+    except Exception as exc:
+        log.error(f"[{device.device_id}] Muse call failed: {exc}")
+        return f"failed: {exc}"
+    finally:
+        # Closing ends audio.playback(), which lets the speaker stream finish
+        # and send the device its EOS. Without that the device's barge flush
+        # would stay armed and swallow the next turn's audio.
+        audio.close()
+        rearm.cancel()
+        ring.cancel()
+        watch.cancel()
+        try:
+            await asyncio.wait_for(asyncio.shield(playback), 10)
+        except (asyncio.TimeoutError, Exception):
+            playback.cancel()
+        await asyncio.gather(rearm, playback, ring, watch, return_exceptions=True)
+        # Hand the ring back: the turn's own end cue paints over this.
+        await device.send_led_anim(dict(device.led_scene["done_anim"]))
+
+def _drain_voice(device: em_device.Device) -> int:
+    n = 0
+    while True:
+        try:
+            device.voice_queue.get_nowait()
+            n += 1
+        except asyncio.QueueEmpty:
+            return n
+
+
+async def _record_announcement(device: em_device.Device) -> bytes:
+    """Pull mic frames until the person stops talking, or the wait expires."""
+    buf = bytearray()
+    speech = False
+    last_speech = 0.0
+    started = time.monotonic()
+    while True:
+        now = time.monotonic()
+        if now - started > em_house_announce.MAX_S:
+            break
+        if not speech and now - started > em_house_announce.WAIT_S:
+            break
+        if speech and now - last_speech > em_house_announce.HUSH_S:
+            break
+        try:
+            item = await asyncio.wait_for(device.voice_queue.get(), timeout=0.3)
+        except asyncio.TimeoutError:
+            continue
+        if item is None or isinstance(item, str):
+            if speech:
+                break
+            continue
+        pcm = bytes(item)
+        buf.extend(pcm)
+        if em_house_announce.is_speech(pcm):
+            speech = True
+            last_speech = time.monotonic()
+    return bytes(buf) if speech else b""
+
+
+async def _play_announcement(pcm: bytes) -> None:
+    async def one(d: em_device.Device) -> None:
+        try:
+            await d.stream_speaker(pcm)
+        except Exception:
+            log.exception(f"[{d.device_id}] house announce playback failed")
+
+    tasks = []
+    for d in list(em_state.devices.values()):
+        if d.data_ws is None:
+            continue
+        tasks.append(asyncio.create_task(one(d)))
+    if tasks:
+        await asyncio.gather(*tasks)
+    seconds = len(pcm) / (em_wire.SPEAKER_RATE * 2) + em_wire.SPEAKER_PRIME_SECONDS
+    await asyncio.sleep(seconds)
+
+
+async def _broadcast_recorded(device: em_device.Device, recorded: bytes) -> None:
+    """Play a recording that was already spoken, on every connected device."""
+    if not recorded or not em_house_announce.is_speech(recorded):
+        log.info(f"[{device.device_id}] Announcement empty — not sending")
+        return
+    playback = em_house_announce.chime() + em_house_announce.to_speaker(recorded)
+    log.info(
+        f"[{device.device_id}] Announcing {len(recorded)} bytes to the house"
+    )
+    await _play_announcement(playback)
+
+
+async def _house_announce(device: em_device.Device) -> None:
+    """Ask on this device, record the answer, play it on every device."""
+    prompt = em_house_announce.load_prompt()
+    if not prompt:
+        log.error("[announce] prompt missing — not asking")
+        return
+    log.info(f"[{device.device_id}] Asking what to announce")
+    if device.private_listening:
+        await device.mic_start_turn()
+    else:
+        await device.mic_start()
+    _drain_voice(device)
+    device.listening = True
+    await em_leds.leds_listening(device)
+    await device.stream_speaker(prompt)
+    await asyncio.sleep(len(prompt) / (em_wire.SPEAKER_RATE * 2) + 0.4)
+    _drain_voice(device)
+    recorded = await _record_announcement(device)
+    await device.mic_stop()
+    device.listening = False
+    await em_leds.leds_off(device)
+    if not recorded:
+        log.info(f"[{device.device_id}] Announcement empty — not sending")
+        return
+    playback = em_house_announce.chime() + em_house_announce.to_speaker(recorded)
+    log.info(
+        f"[{device.device_id}] Announcing {len(recorded)} bytes to the house"
+    )
+    await _play_announcement(playback)
 
 async def run_voice_locked(device: em_device.Device, trigger_label: str = "unknown",
                             is_wakeword: bool = False, session: int | None = None):
@@ -102,6 +316,8 @@ async def run_voice_locked(device: em_device.Device, trigger_label: str = "unkno
 
             stop_spin = asyncio.Event()
             spin_task = None
+            # Follow-up countdown — runs only during a follow-up window.
+            countdown_task = None
             # Barge-in watcher state — reset per turn iteration below.
             watcher          = None
             playback_started = asyncio.Event()
@@ -120,10 +336,21 @@ async def run_voice_locked(device: em_device.Device, trigger_label: str = "unkno
                 watcher = None
 
             async def cleanup_esphome():
+                nonlocal countdown_task
                 device.thinking  = False
                 device.listening = False
                 await em_device.push_device_state(device)
                 stop_spin.set()
+                # Cancel the countdown too, or a pending tick paints a partial
+                # ring after leds_turn_end has cleared it — the ring would go
+                # dark and then show three segments for half a second.
+                if countdown_task is not None and not countdown_task.done():
+                    countdown_task.cancel()
+                    try:
+                        await countdown_task
+                    except asyncio.CancelledError:
+                        pass
+                countdown_task = None
                 if spin_task and not spin_task.done():
                     spin_task.cancel()
                     try:
@@ -133,9 +360,15 @@ async def run_voice_locked(device: em_device.Device, trigger_label: str = "unkno
                 await em_leds.leds_turn_end(device)
 
             async def on_thinking_esphome():
-                nonlocal spin_task, watcher
+                nonlocal spin_task, watcher, countdown_task
                 if stop_spin.is_set():
                     return  # cleanup already ran; turn is over
+                # The user spoke, so the window did not run out: stop the
+                # countdown before the spinner takes the ring, or its next
+                # frame lands on top of the spinner.
+                if countdown_task is not None and not countdown_task.done():
+                    countdown_task.cancel()
+                    countdown_task = None
                 device.thinking  = True
                 device.listening = False
                 await em_device.push_device_state(device)
@@ -304,15 +537,28 @@ async def run_voice_locked(device: em_device.Device, trigger_label: str = "unkno
             turn_label      = trigger_label
             preroll_discard = em_listen.tail_discard(
                 is_wakeword, session is not None, esphome.VOICE_PREROLL_DISCARD)
+            # None on the first (wake/button) turn — mints a fresh id there.
+            # Carried forward across continuation/follow-up turns below so
+            # HA's conversation agent keeps short-term context.
+            conversation_id = None
             while True:
                 should_continue = False
+                turn_ok         = False
                 try:
-                    should_continue = await esphome.trigger_voice_turn(
+                    should_continue, turn_ok, conversation_id = await esphome.trigger_voice_turn(
                         device=device,
                         on_thinking=on_thinking_esphome,
                         post_turn_play=post_turn_play_esphome,
+                        muse_call=_run_muse_call,
                         trigger_label=turn_label,
                         preroll_discard=preroll_discard,
+                        conversation_id=conversation_id,
+                        # Only follow-up turns get the longer, user-tuned
+                        # grace period — the original wake/button/barge/
+                        # HA-continuation turns keep em_turnclock's default.
+                        no_speech_timeout=(
+                            FOLLOWUP_NO_SPEECH_TIMEOUT if turn_label == "followup" else None
+                        ),
                     )
                 finally:
                     # Watcher spans thinking→playback and is owned here:
@@ -328,6 +574,18 @@ async def run_voice_locked(device: em_device.Device, trigger_label: str = "unkno
                         await device.mic_stop()
                     await cleanup_esphome()
                     log.info(f"[{device.device_id}] Voice turn complete (esphome mode)")
+
+                if device.house_announce:
+                    device.house_announce = False
+                    await _house_announce(device)
+                    break
+
+                if device.house_announce_clip:
+                    device.house_announce_clip = False
+                    clip = device.turn_pcm or b""
+                    device.turn_pcm = None
+                    await _broadcast_recorded(device, clip)
+                    break
 
                 if device.barge_detected and device.barge_ceded:
                     # Another Echo won the interrupting utterance, or there is
@@ -369,6 +627,9 @@ async def run_voice_locked(device: em_device.Device, trigger_label: str = "unkno
                     device.barge_detected = False
                     device.cancel_event.clear()
                     log.info(f"[{device.device_id}] Barge-in: starting interrupting turn")
+                    # Fresh conversation — an interrupting command is a new
+                    # utterance, not a reply to what was just cut off.
+                    conversation_id = None
                     await device.mic_start()  # defensive no-op if running
                     # Re-arm listening state — cleanup_esphome() in the
                     # finally just turned the ring off, which left the
@@ -441,6 +702,65 @@ async def run_voice_locked(device: em_device.Device, trigger_label: str = "unkno
                     stop_spin.clear()
                     spin_task = None
                     # Fresh phase flag for the next turn's watcher.
+                    playback_started = asyncio.Event()
+                elif turn_ok and not device.cancel_event.is_set():
+                    # Open a follow-up window ONLY after a turn that actually
+                    # produced a spoken answer (trace.outcome == "ok" — see
+                    # trigger_voice_turn) and HA didn't itself ask a follow-up
+                    # question. This is deliberately narrower than "wasn't a
+                    # clean no-speech timeout": PR #208 review caught that
+                    # every failure outcome (stream_timeout, pipeline_refused,
+                    # tts_error, no_tts) also left the old no_speech_timeout_hit
+                    # check False, so a turn that errored out — or one that
+                    # only picked up noise without producing a real reply —
+                    # opened a window exactly like a real answer did. Noise
+                    # alone must close the loop, not extend it.
+                    #
+                    # No chime — a follow-up turn that starts silently and a
+                    # chime playing into a mic that's about to listen for it
+                    # were the two ways this used to loop forever (device
+                    # hears its own tone, speech_seen latches true, the
+                    # no-speech timeout can never fire again for that turn).
+                    #
+                    # Chains: another "ok" answer re-enters this branch and
+                    # opens another window. Ends the moment a "followup" turn
+                    # comes back with turn_ok=False (see the final `else`) —
+                    # noise, silence, or a genuine error all close it the same
+                    # way, just distinguished from an initial accidental wake
+                    # by the longer FOLLOWUP_NO_SPEECH_TIMEOUT grace period.
+                    log.info(f"[{device.device_id}] Opening follow-up listening window ({FOLLOWUP_NO_SPEECH_TIMEOUT}s)")
+                    # Same split as the continuation branch above, and for the
+                    # same reason: a private Echo sends NOTHING on the wake
+                    # stream, so reopening it here listens to silence for nine
+                    # seconds and the window can only ever end in a timeout.
+                    # The follow-up rides a bounded turn stream instead, as a
+                    # button press does.
+                    if device.private_listening:
+                        await device.mic_stop()
+                        await device.mic_start_turn()
+                    else:
+                        await device.mic_start()
+                    drained = 0
+                    while not device.voice_queue.empty():
+                        try:
+                            device.voice_queue.get_nowait()
+                            drained += 1
+                        except asyncio.QueueEmpty:
+                            break
+                    if drained:
+                        log.debug(f"[{device.device_id}] Follow-up window: drained {drained} stale frames")
+                    device.listening = True
+                    await em_leds.leds_listening(device)
+                    await em_device.push_device_state(device)
+                    # Then count the window down on the ring. Started after the
+                    # listening frame so the ring is full for the first tick.
+                    countdown_task = asyncio.create_task(
+                        em_leds.leds_followup_countdown(device, FOLLOWUP_NO_SPEECH_TIMEOUT)
+                    )
+                    turn_label      = "followup"
+                    preroll_discard = 0
+                    stop_spin.clear()
+                    spin_task = None
                     playback_started = asyncio.Event()
                 else:
                     break
