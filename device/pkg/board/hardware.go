@@ -50,6 +50,49 @@ type Hardware struct {
 	Loopback     PCM
 	LoopbackRate int
 	LoopbackChs  int
+	// MuteKey is the evdev code the board's mic-off button reports, 0 where
+	// it is the ordinary KEY_MUTE. The Spot has no mute key at all: its
+	// mic-off button is wired to KEY_POWER, so a firmware that only knows
+	// 113 never sees a mute and the ring never turns red, while Amazon's
+	// own privacy driver toggles underneath — the two then disagree and
+	// reconcilePrivacy pulls them back to muted. Held as data because the
+	// code is the board's, not the driver's.
+	MuteKey uint16
+
+	// ScreenWakeFile is touched on every button press with the time day
+	// brightness should hold until, for boards whose screen dims itself.
+	// The Spot's night dim is a root script reading this path (the panel
+	// writes the same file on a tap); a button press is just as much an
+	// interaction as a tap, and a device that stays dark when you press it
+	// reads as broken. "" where the board has no screen to wake.
+	ScreenWakeFile string
+	// ScreenWakeMs is how long that hold lasts, matching the panel's tap.
+	ScreenWakeMs int64
+	// ScreenBacklight is the sysfs brightness the wake writes DIRECTLY, so
+	// the screen is lit by the time the person has finished speaking. The
+	// hold file alone is not enough: the dim script polls it every two
+	// seconds, so a wake word left the Spot dark for up to that long, which
+	// is the delay it was meant to remove. This does not race the script —
+	// the hold goes down first, so the script's next pass agrees.
+	// "" where the board has no backlight to write.
+	ScreenBacklight string
+	// ScreenDayBrightness is what to write there: the script's own DAY.
+	ScreenDayBrightness int
+
+	// GrabInputs takes the Keys devices exclusively (EVIOCGRAB), so Android
+	// does not also act on the presses. Reading an evdev node does not
+	// consume its events — every reader gets a copy — so without this the
+	// Spot's action button reaches Android as the power key and raises the
+	// keyguard over the panel (a black screen over the clock face), and the
+	// volume keys raise Android's own slider on top of the codec level
+	// EchoMuse is setting. Needed wherever an Android UI runs above us.
+	//
+	// Off by default: taking an input device exclusively is not a change to
+	// make untested on a board whose shipped behaviour has always been to
+	// share. A grab failure is logged and tolerated — the buttons still
+	// work, Android just sees them too.
+	GrabInputs bool
+
 	// MicMutes are the switches that silence the microphones in hardware,
 	// written "1" on mute and "0" on unmute beside stopping the stream.
 	MicMutes []string
@@ -466,9 +509,17 @@ type Layout struct {
 	RingLED0 float64
 	// MuteLEDGPIO is "" when the board has no mute LED GPIO to drive.
 	MuteLEDGPIO string
-	Capture     *PCMAddr // nil when not found
-	Playback    *PCMAddr
-	Mics        MicArray
+	// GrabInputs is the board's; see Hardware.
+	GrabInputs bool
+	// MuteKey, ScreenWakeFile and ScreenWakeMs are the board's; see Hardware.
+	MuteKey             uint16
+	ScreenWakeFile      string
+	ScreenWakeMs        int64
+	ScreenBacklight     string
+	ScreenDayBrightness int
+	Capture             *PCMAddr // nil when not found
+	Playback            *PCMAddr
+	Mics                MicArray
 	// Loopback is nil when the board has none or it was not found;
 	// LoopbackRate and LoopbackChs are the board's.
 	Loopback                  *PCMAddr
@@ -501,7 +552,11 @@ func Resolve(root string, b *Board) *Layout {
 		hw = b.Hardware
 	}
 	l := &Layout{Board: b, MuteLEDGPIO: hw.MuteLEDGPIO, LightSensors: hw.LightSensors,
-		HCI: hw.HCI, HCIPollRead: hw.HCIPollRead,
+		GrabInputs: hw.GrabInputs, MuteKey: hw.MuteKey,
+		ScreenWakeFile: hw.ScreenWakeFile, ScreenWakeMs: hw.ScreenWakeMs,
+		ScreenBacklight:     hw.ScreenBacklight,
+		ScreenDayBrightness: hw.ScreenDayBrightness,
+		HCI:                 hw.HCI, HCIPollRead: hw.HCIPollRead,
 		Routes: hw.Routes, InputGains: hw.InputGains, Speaker: hw.Speaker}
 	note := func(part, want, got string, err error) {
 		var line string
@@ -613,4 +668,139 @@ func (l *Layout) MicADCs() []string {
 		return []string{"A", "B", "C", "D"}
 	}
 	return out
+}
+
+// rookMics is the Echo Spot's array. The capture codec is a TLV320AIC3101
+// with TWO ADCs taking four mics differentially, and the driver reports a
+// FIXED six channels (`tinypcminfo -D 0 -d 24`: channels min=max=6). Four
+// mics on ch0-3.
+//
+// ch4 and ch5 are a stereo playback loopback, not idle channels. Exact
+// digital zero in silence is what a loopback looks like when nothing is
+// playing, and that was misread as "no reference" until a tone was played
+// (2026-10-02, this unit): a 0.1 FS 1kHz tone came back on the playing side
+// at -23.0 dBFS RMS while the mics sat near -46. Left-only playback appears
+// on ch4 and is inaudible; right-only appears on ch5 and is what the mics
+// hear. The speaker is the right channel, so the reference is ch5 — the same
+// "driver emits both, only the right reaches the speaker" split as biscuit.
+//
+// There is no centre mic, so the wake word takes the FIRST perimeter entry,
+// and ch2 is listed first for that reason. It is ch2 by MEASUREMENT, not
+// geometry: the four capsules sit within 0.5dB of each other in level and
+// SNR, so loudness says nothing about which one the classifier prefers.
+// Utterances that fire out of 5, two recordings scored offline against the
+// controller's own model and threshold:
+//
+//	         rec1  rec2
+//	ch0        2     2
+//	ch1        1     2
+//	ch2        3     4      <- matches max-of-4 with no protocol change
+//	ch3        1     3
+//	max-of-4   3     5
+//
+// Two alternatives are worse and should not be reinstated: averaging the
+// four comb-filters the speech, since the capsules are physically separated
+// (0.478 against 0.906 for the best capsule on one utterance); selecting by
+// energy picks the loudest capsule rather than the clearest. Do NOT "fix"
+// this by summing them either — at this aperture diffuse-field noise is
+// 0.84-0.99 correlated below 1.5kHz, so a sum has nothing uncorrelated to
+// cancel.
+//
+// This is a property of which capsule faces the room, so re-measure per unit
+// and after moving a device — and that is the weakness. biscuit also takes
+// its wake stream from a fixed channel, but ch6 is its omnidirectional
+// CENTRE mic and so is placement-independent by construction; this is a rim
+// capsule chosen by measurement.
+//
+// The angles are PLACEHOLDERS, evenly spaced, not the real bearings. They
+// affect the REPORTED direction only: channel selection is by onset energy
+// and is unaffected, and rook has no ring to draw a direction arc on.
+// Measuring the real bearings is an open item, so the perimeter is ordered
+// by wake preference rather than by angle.
+var rookMics = MicArray{
+	Channels: 6,
+	Perimeter: []Mic{
+		{Ch: 2, Angle: 180}, {Ch: 3, Angle: 270}, {Ch: 0, Angle: 0}, {Ch: 1, Angle: 90},
+	},
+	Centre:  -1,
+	EchoRef: 5,
+}
+
+// rookMicMutes: the AIC3101 has two converters, not the AIC32x4's four, so a
+// fixed A..D failed half its writes on a Spot and logged "4 of 8 ADC mute
+// controls failed" on every toggle — a warning on healthy hardware, which is
+// how people learn to ignore the log.
+var rookMicMutes = []string{
+	"ADC_A Left Mute", "ADC_A Right Mute",
+	"ADC_B Left Mute", "ADC_B Right Mute",
+}
+
+// rookRoutes: the AIC3101 has two ADCs, so only A and B are closed. Writing
+// C and D is harmless to the audio and makes a healthy boot log "2 of 10
+// DAPM routes failed - audio may be silent", a warning that points at
+// nothing. Amazon's own rook config sets exactly A and B (its
+// audio_device.xml, read via techo5's firmware dump).
+var rookRoutes = []Ctl{
+	{"ADC_B Right Ip Select ADC_B DIF1_R switch", []string{"1"}},
+	{"ADC_B Left Ip Select ADC_B DIF1_L switch", []string{"1"}},
+	{"ADC_A Right Ip Select ADC_A DIF1_R switch", []string{"1"}},
+	{"ADC_A Left Ip Select ADC_A DIF1_L switch", []string{"1"}},
+
+	{"HPR Output Mixer R_DAC Switch", []string{"1"}},
+	{"HPL Output Mixer L_DAC Switch", []string{"1"}},
+}
+
+var rookInputGains = []Ctl{
+	{"ADC_A DIF1_L Input Gain", []string{"0"}},
+	{"ADC_A DIF1_R Input Gain", []string{"0"}},
+	{"ADC_B DIF1_L Input Gain", []string{"0"}},
+	{"ADC_B DIF1_R Input Gain", []string{"0"}},
+}
+
+var rookHardware = &Hardware{
+	Keys: []Input{
+		{Name: "mtk-kpd", Fallback: "/dev/input/event1"}, // action (KEY_POWER)
+		{Name: "keys", Fallback: "/dev/input/event4"},    // volume
+	},
+	// No i2c ring: the round LCD replaces it, and internal/bindings/led's
+	// panel controller stands in behind the same led.Controller interface.
+	//
+	// rook HAS a mute LED and Amazon's privacy driver owns it — the same
+	// arrangement as a FireOS 6 biscuit, on a FireOS 5 board — so none is
+	// stated here and server/privacy.go reconciles the two mutes instead.
+	// This said "no LED" until 2026-10-04, read off the device tree's "LEDs:
+	// none besides the backlight" rather than off a device; the lit red
+	// button on a muted unit is what disproved it.
+	Capture:  PCM{Name: "TLV320AIC3101 Capture", Fallback: &PCMAddr{0, 24}},
+	Playback: PCM{Name: "TLV320AIC3204 Playback", Fallback: &PCMAddr{0, 23}},
+	Mics:     rookMics,
+	MicMutes: rookMicMutes,
+	// The Spot runs the panel APK on a live Android, so every press Android
+	// also sees acts twice: the action button is KEY_POWER on this board and
+	// raises the keyguard over the panel. Taken exclusively here.
+	GrabInputs: true,
+	// There is no KEY_MUTE on this board; the mic-off button is KEY_POWER.
+	MuteKey: 116,
+	// The night dim is a root script (scripts/03-rook-backlight.sh) reading
+	// this file; the panel writes it on a tap and a button press means the
+	// same thing. 20s matches the panel's TAP_HOLD_MS.
+	ScreenWakeFile: "/data/data/com.echomuse.rookpanel/files/bright_until",
+	ScreenWakeMs:   20_000,
+	// Must stay DAY in scripts/03-rook-backlight.sh; the two write the same
+	// node and a mismatch would flicker between them.
+	ScreenBacklight:     "/sys/class/leds/lcd-backlight/brightness",
+	ScreenDayBrightness: 249,
+	Routes:              rookRoutes,
+	InputGains:          rookInputGains,
+	// No /dev/stpbt. rook's Broadcom BCM43569 speaks H4 over UART, so the
+	// node MediaTek's combo chip exposes is simply not there and the BLE
+	// proxy cannot run.
+	HCI: "",
+	Speaker: Speaker{
+		AmpSwitch: tlvAmp,
+		Volume:    tlvVolume,
+		Jack:      tlvJack,
+		// biscuit's band until the Spot's own driver is measured.
+		BassGuard: BassBand{CrossoverHz: 115, ThresholdDb: -50},
+	},
 }

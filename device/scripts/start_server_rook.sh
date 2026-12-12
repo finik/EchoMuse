@@ -1,0 +1,1 @@
+../../controller/device_payloads/rook/start_server_rook.sh

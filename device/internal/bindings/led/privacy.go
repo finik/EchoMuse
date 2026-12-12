@@ -40,6 +40,27 @@ var (
 	privacyGPIO bool
 )
 
+// Two layouts, because the driver is not packaged the same way on every board.
+// biscuit's FireOS 6 kernel puts the attributes in an `amz_privacy` subnode;
+// rook's FireOS 5 kernel exposes them DIRECTLY on the keypad
+// (/sys/devices/soc/10010000.keypad/privacy_state), with no subnode.
+//
+// Matching only the first shape left PrivacyDriver() false on rook, so the
+// reconciliation never ran there and the two mutes drifted apart — ours and
+// Amazon's, each toggled by the same button press and neither aware of the
+// other. One of them is then always muting the microphone, the red LED and
+// the red ring disagree, and no sequence of presses clears both because a
+// press moves them together. Seen on the Bedroom Spot 2026-10-03 and the
+// Family Room 10-04.
+//
+// This also corrects a belief recorded elsewhere, that "FireOS 5's kernel has
+// no such driver". True of biscuit, false of rook: a FireOS 5 board can have
+// it. Which is why no Dot ever hit this — a FireOS 5 Dot genuinely has no
+// second mute, so EchoMuse's own is the only one.
+//
+// Still resolved by GLOB rather than a fixed path: 10010000 is an address,
+// not a name, and the resolve-by-name rule applies here as it does to event
+// nodes and i2c.
 func privacyDir() string {
 	privacyOnce.Do(func() {
 		privacyPath, privacyGPIO = findPrivacy("/sys/devices")
@@ -50,9 +71,11 @@ func privacyDir() string {
 // findPrivacy takes gpio-privacy only if its state reads as 0 or 1: following
 // a value we cannot interpret would leave the button unable to unmute.
 func findPrivacy(root string) (dir string, gpio bool) {
-	matches, _ := filepath.Glob(filepath.Join(root, "soc/*/amz_privacy/privacy_state"))
-	if len(matches) > 0 {
-		return filepath.Dir(matches[0]), false
+	// amz_privacy on biscuit; rook's driver sits directly under soc/*.
+	for _, pat := range []string{"soc/*/amz_privacy/privacy_state", "soc/*/privacy_state"} {
+		if matches, _ := filepath.Glob(filepath.Join(root, pat)); len(matches) > 0 {
+			return filepath.Dir(matches[0]), false
+		}
 	}
 	dir = filepath.Join(root, "platform/gpio-privacy")
 	if _, err := readLatch(dir); err != nil {

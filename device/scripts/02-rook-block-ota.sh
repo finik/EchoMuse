@@ -1,0 +1,1 @@
+../../controller/device_payloads/rook/02-rook-block-ota.sh

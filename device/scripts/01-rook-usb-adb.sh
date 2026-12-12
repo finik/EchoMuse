@@ -1,0 +1,1 @@
+../../controller/device_payloads/rook/01-rook-usb-adb.sh

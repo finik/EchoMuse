@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"golang.org/x/sys/unix"
 	"log"
 	"math"
@@ -136,9 +137,46 @@ func NewServer(buttonController buttons.Controller, microphone mic.Microphone, s
 			time.Sleep(stillWait)
 		}
 
-		ledController, err := internalLed.NewDefaultController()
-		if err != nil {
-			log.Fatalf("Failed to initialize LED controller: %v", err)
+		// On a board whose display stands in for the ring (rook), the panel
+		// satisfies the same led.Controller interface, so every existing cue
+		// drives the screen with no parallel code path.
+		//
+		// Selection is on POSITIVE EVIDENCE — a real i2c ring, or a panel that
+		// answered — never by preference. A controller installed speculatively
+		// claims the ring's job on a board that has one, then paints nothing.
+		//
+		// THE RING IS TRIED FIRST, and the order is load-bearing. Both probes
+		// are positive tests, but their costs are wildly different: the i2c
+		// probe is a single sysfs write that fails instantly on a board without
+		// the chip, while the panel probe waits for an Android app that may
+		// still be launching. Panel-first therefore spends the panel's whole
+		// retry budget on every board that has a ring — delaying the Dot's LEDs
+		// by ~12s at boot, on top of the uptime wait below, which is most of a
+		// minute where the ring is the only way to say "no controller yet".
+		// Ring-first puts the waiting on the board that needs it.
+		var (
+			ledController led.Controller
+			ledErr        error
+		)
+		if ring, rerr := internalLed.NewDefaultController(); rerr == nil {
+			ledController = ring
+		} else if pc := internalLed.NewPanelController(); pc != nil {
+			if perr := pc.Init(); perr == nil {
+				ledController = pc
+				log.Printf("LED: no i2c ring (%v); display panel answered — using it as the ring", rerr)
+			} else {
+				ledErr = fmt.Errorf("no i2c ring (%v) and no display panel (%v)", rerr, perr)
+			}
+		}
+		if ledErr != nil {
+			// Not fatal: a board with no LED ring must still boot as a voice
+			// assistant. rook has no ring at all — its round LCD replaces it —
+			// so NewDefaultController finds no i2c ring driver. Everything
+			// downstream already tolerates a nil controller, since it is nil for
+			// the first seconds of every boot while this goroutine waits on
+			// uptime; the ring simply stays absent.
+			log.Printf("LED controller unavailable, continuing without the ring: %v", ledErr)
+			return
 		}
 
 		server.ledMu.Lock()
@@ -160,12 +198,14 @@ func NewServer(buttonController buttons.Controller, microphone mic.Microphone, s
 			server.mute.showMuteLEDs()
 			setMuteButtonLED(true)
 		}
-		// amz_privacy boots unmuted whatever we restored; gpio-privacy may
-		// have changed while we were not running.
+		// amz_privacy boots unmuted whatever we restored on biscuit; on rook
+		// it boots MUTED whatever the button was left at, which is why this
+		// passes atBoot=true (privacy.go). gpio-privacy may have changed
+		// while we were not running.
 		if internalLed.PrivacyLatch() {
 			go server.mute.monitorLatch()
 		} else {
-			server.mute.reconcilePrivacySoon()
+			server.mute.reconcilePrivacySoon(true)
 		}
 	}()
 

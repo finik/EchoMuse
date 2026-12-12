@@ -1574,6 +1574,11 @@ func onWakeCrossing(cc *client.ControlClient, dc *client.DataClient,
 	spk *speaker.PcmSpeaker, srv *server.Server,
 	score, crossed float32, at time.Time) {
 	ageMs := time.Since(at).Milliseconds()
+	// Being spoken to is interaction: wake a screen that dims itself, the
+	// same as a button press or a tap on the panel. Before the crossing is
+	// filtered below, because a muted or wake-word-off device that heard you
+	// should still light up — it is about to tell you why it is not acting.
+	board.WakeScreen()
 	if config.Get().Snapshot().OwwOnDevice != config.OnDeviceOn {
 		cc.SendOwwShadowCross(score, ageMs)
 		return
@@ -1663,6 +1668,15 @@ func syncListenState(dc *client.DataClient, cc *client.ControlClient, force bool
 func applyBleConfig(scanner *bluetooth.Scanner, bridge *bluetooth.Bridge) {
 	snap := config.Get().Snapshot()
 	proxy := snap.BleProxyEnabled != nil && *snap.BleProxyEnabled
+	// The controller's toggle is fleet-wide in shape, and a board with no
+	// HCI character device has nothing to open. Dropped here with a line
+	// saying so, rather than discovered as a transport error after the
+	// scanner has started — rook's Broadcom radio is H4 over UART and has
+	// no /dev/stpbt at all.
+	if proxy && board.CurrentLayout().HCI == "" {
+		log.Printf("[ble] proxy requested but this board has no HCI device — left off")
+		proxy = false
+	}
 	scanner.SetEnabled(proxy)
 	sendspinProxy(scanner.Enabled())
 	// Connections live inside the scan session, so they need the proxy on.

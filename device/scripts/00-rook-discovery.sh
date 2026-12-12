@@ -1,0 +1,1 @@
+../../controller/device_payloads/rook/00-rook-discovery.sh
